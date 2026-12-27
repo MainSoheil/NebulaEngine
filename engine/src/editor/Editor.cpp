@@ -34,12 +34,61 @@ void appendHierarchy(const Scene& scene, EntityId parent, int depth,
 
 } // namespace
 
+
+bool Editor::refuseMutation(const char* operation) const {
+    if (runtime == RuntimeState::Editing) return false;
+    log::warn("Editor: {} refused while {}; stop play mode to edit the authored scene",
+              operation, runtime == RuntimeState::Playing ? "playing" : "paused");
+    return true;
+}
+
+bool Editor::play() {
+    if (!scene || runtime != RuntimeState::Editing) return false;
+    runtimeScene_ = scene->clone();
+    runtime = RuntimeState::Playing;
+    stepRequested_ = false;
+    log::info("Editor: play (runtime snapshot of {} entities; authored scene preserved)",
+              runtimeScene_->size());
+    return true;
+}
+
+bool Editor::pause() {
+    if (runtime != RuntimeState::Playing) return false;
+    runtime = RuntimeState::Paused;
+    return true;
+}
+
+bool Editor::resume() {
+    if (runtime != RuntimeState::Paused) return false;
+    runtime = RuntimeState::Playing;
+    stepRequested_ = false;
+    return true;
+}
+
+bool Editor::stop() {
+    if (runtime == RuntimeState::Editing) return false;
+    runtimeScene_.reset(); // simulation changes die with the snapshot
+    runtime = RuntimeState::Editing;
+    stepRequested_ = false;
+    if (scene && selected != kNoEntity && !scene->find(selected)) selected = kNoEntity;
+    log::info("Editor: stop (authored scene restored)");
+    return true;
+}
+
+Scene* Editor::activeScene() {
+    return runtimeScene_ ? &*runtimeScene_ : scene;
+}
+
+const Scene* Editor::activeScene() const {
+    return runtimeScene_ ? &*runtimeScene_ : scene;
+}
+
 Entity* Editor::selectedEntity() {
     return scene ? scene->find(selected) : nullptr;
 }
 
 Entity* Editor::createPrimitive(const std::string& primitive) {
-    if (!scene) return nullptr;
+    if (!scene || refuseMutation("create")) return nullptr;
     // Spawn in front of the camera so new objects are immediately visible.
     const glm::vec3 at = scene->camera.transform.position +
                          scene->camera.transform.forward() * 6.0f;
@@ -50,7 +99,7 @@ Entity* Editor::createPrimitive(const std::string& primitive) {
 }
 
 Entity* Editor::createLight(LightType type) {
-    if (!scene) return nullptr;
+    if (!scene || refuseMutation("create light")) return nullptr;
     Light light;
     light.type = type;
     const char* name = type == LightType::Directional ? "Directional Light"
@@ -64,6 +113,7 @@ Entity* Editor::createLight(LightType type) {
 }
 
 Entity* Editor::duplicateSelected() {
+    if (refuseMutation("duplicate")) return nullptr;
     Entity* source = selectedEntity();
     if (!source) return nullptr;
     Entity copy = *source;
@@ -80,13 +130,14 @@ Entity* Editor::duplicateSelected() {
 }
 
 bool Editor::deleteSelected() {
-    if (!scene || selected == kNoEntity) return false;
+    if (!scene || selected == kNoEntity || refuseMutation("delete")) return false;
     const bool removed = scene->destroy(selected);
     if (removed) selected = kNoEntity;
     return removed;
 }
 
 bool Editor::renameSelected(const std::string& name) {
+    if (refuseMutation("rename")) return false;
     Entity* entity = selectedEntity();
     if (!entity || name.empty()) return false;
     entity->name = name;
@@ -105,20 +156,24 @@ float Editor::snap(float value) const {
 }
 
 void Editor::setSelectedPosition(glm::vec3 position) {
+    if (refuseMutation("inspector edit")) return;
     if (Entity* entity = selectedEntity())
         entity->transform.position = {snap(position.x), snap(position.y), snap(position.z)};
 }
 
 void Editor::setSelectedEulerDegrees(glm::vec3 degrees) {
+    if (refuseMutation("inspector edit")) return;
     if (Entity* entity = selectedEntity()) entity->transform.setEulerDegrees(degrees);
 }
 
 void Editor::setSelectedScale(glm::vec3 scale) {
+    if (refuseMutation("inspector edit")) return;
     if (Entity* entity = selectedEntity())
         entity->transform.scale = glm::max(scale, glm::vec3{0.001f});
 }
 
 void Editor::nudgeSelected(glm::vec3 delta) {
+    if (refuseMutation("inspector edit")) return;
     Entity* entity = selectedEntity();
     if (!entity) return;
     if (gizmoAxis != GizmoAxis::None) {
@@ -173,6 +228,7 @@ bool Editor::pickAndSelect(glm::vec2 ndc, float aspect) {
 
 void Editor::gizmoDrag(glm::vec2 mouseDeltaPixels, glm::vec3 cameraRight, glm::vec3 cameraUp,
                        float worldPerPixel) {
+    if (refuseMutation("gizmo drag")) return;
     Entity* entity = selectedEntity();
     if (!entity) return;
     const float dx = mouseDeltaPixels.x;

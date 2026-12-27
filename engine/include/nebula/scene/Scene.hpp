@@ -59,6 +59,11 @@ public:
     [[nodiscard]] const std::deque<Entity>& entities() const { return entities_; }
     [[nodiscard]] std::size_t size() const { return entities_.size(); }
     void clear();
+    // Deep copy for edit/play isolation: entities, camera and settings are
+    // copied, and every distinct mesh is cloned too, so simulating (or even
+    // editing vertices) in the copy can never mutate the authored scene.
+    // Entity ids are preserved, so selection survives the switch.
+    [[nodiscard]] Scene clone() const;
 
     // Fill frame with everything visible. aspect = viewport width / height.
     void buildFrame(FrameData& frame, float aspect, bool editorMode,

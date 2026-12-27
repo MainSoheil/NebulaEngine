@@ -21,6 +21,9 @@ enum class RuntimeState { Editing, Playing, Paused };
 // behaviour is tested once and shared by both front-ends.
 class Editor {
 public:
+    // The authored scene. While playing, simulation runs on a deep-copied
+    // runtime scene (see play()); this pointer always stays the authored one,
+    // so saving or inspecting during play can never capture runtime state.
     Scene* scene = nullptr;
     EntityId selected = kNoEntity;
     GizmoMode gizmoMode = GizmoMode::Translate;
@@ -29,6 +32,33 @@ public:
     bool wireframe = false;
     bool showGrid = true;
     float snapStep = 0.0f; // metres / degrees; 0 = snapping off
+
+    // --- edit/play isolation -------------------------------------------------
+    // play() snapshots the authored scene; fixedUpdate/simulation must mutate
+    // activeScene(), never `scene`. stop() discards the snapshot, restoring
+    // the authored scene exactly as it was. Editor mutation operations
+    // (create/delete/duplicate/rename/nudge/gizmo/inspector setters) are
+    // refused while playing or paused, so authored data cannot change
+    // mid-simulation by accident.
+    bool play();
+    bool pause();
+    bool resume();
+    bool stop();
+    [[nodiscard]] bool isPlaying() const { return runtime == RuntimeState::Playing; }
+    [[nodiscard]] bool isPaused() const { return runtime == RuntimeState::Paused; }
+    [[nodiscard]] bool inRuntime() const { return runtimeScene_.has_value(); }
+    // The scene to simulate and draw: runtime copy while playing/paused,
+    // the authored scene while editing. Null only if no scene is attached.
+    [[nodiscard]] Scene* activeScene();
+    [[nodiscard]] const Scene* activeScene() const;
+    // Single-step while paused: the front-end asks the fixed timestep for
+    // exactly one step; this flag records the request for UI state.
+    void requestStep() { if (isPaused()) stepRequested_ = true; }
+    [[nodiscard]] bool consumeStepRequest() {
+        const bool requested = stepRequested_;
+        stepRequested_ = false;
+        return requested;
+    }
 
     [[nodiscard]] Entity* selectedEntity();
     void select(EntityId id) { selected = id; }
@@ -63,6 +93,9 @@ public:
 
 private:
     [[nodiscard]] float snap(float value) const;
+    [[nodiscard]] bool refuseMutation(const char* operation) const;
+    std::optional<Scene> runtimeScene_;
+    bool stepRequested_ = false;
 };
 
 } // namespace nebula

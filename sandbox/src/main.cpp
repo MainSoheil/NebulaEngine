@@ -112,6 +112,9 @@ public:
     SandboxExperiment() { editor.scene = &scene; }
 
     void fixedUpdate(double dt) override {
+        // Simulation only ever touches the runtime snapshot. In edit mode
+        // nothing moves, so the authored scene cannot drift by being viewed.
+        if (!editor.inRuntime()) return;
         time_ += dt;
         if (Entity* pivot = findByName("Orbit Pivot")) {
             const glm::quat turn =
@@ -126,7 +129,7 @@ public:
 
     void update(const Input& input, double frameSeconds) override {
         const float dt = static_cast<float>(frameSeconds);
-        Camera& camera = scene.camera;
+        Camera& camera = editor.activeScene()->camera;
 
         // --- camera -------------------------------------------------------
         const float speed = (input.isDown(Key::Shift) ? 14.0f : 4.5f) * dt;
@@ -148,9 +151,13 @@ public:
 
         // --- editor mode / view ------------------------------------------
         if (input.wasPressed(Key::Tab)) {
-            editor.runtime = editor.runtime == RuntimeState::Editing ? RuntimeState::Playing
-                                                                     : RuntimeState::Editing;
-            log::info("Editor: {} mode", editor.runtime == RuntimeState::Editing ? "edit" : "play");
+            // Play snapshots the authored scene; Stop discards the snapshot.
+            if (editor.runtime == RuntimeState::Editing) (void)editor.play();
+            else (void)editor.stop();
+        }
+        if (input.wasPressed(Key::P)) {
+            if (editor.isPlaying()) (void)editor.pause();
+            else if (editor.isPaused()) (void)editor.resume();
         }
         if (input.wasPressed(Key::G)) editor.showGrid = !editor.showGrid;
         if (input.wasPressed(Key::F1)) editor.wireframe = !editor.wireframe;
@@ -189,7 +196,7 @@ public:
             if (dragDistance_ > 4.0f) {
                 dragging_ = true;
                 const float distance =
-                    glm::length(camera.transform.position - scene.worldPosition(editor.selected));
+                    glm::length(camera.transform.position - editor.activeScene()->worldPosition(editor.selected));
                 editor.gizmoDrag({input.mouseDeltaX(), input.mouseDeltaY()},
                                  camera.transform.right(), camera.transform.up(),
                                  distance * 0.0016f);
@@ -224,7 +231,7 @@ public:
             if (size.height > 0) aspect = static_cast<float>(size.width) / static_cast<float>(size.height);
         }
         const bool editing = editor.runtime == RuntimeState::Editing;
-        scene.buildFrame(frame, aspect, editing, editor.selected);
+        editor.activeScene()->buildFrame(frame, aspect, editing, editor.selected);
         frame.wireframe = editor.wireframe;
         if (!editor.showGrid) {
             std::erase_if(frame.items, [](const DrawItem& item) {
@@ -238,13 +245,14 @@ public:
             }
             DrawItem marker;
             marker.mesh = axes_;
-            marker.model = glm::translate(glm::mat4{1.0f}, scene.worldPosition(editor.selected));
+            marker.model = glm::translate(glm::mat4{1.0f}, editor.activeScene()->worldPosition(editor.selected));
             marker.material.unlit = true;
             frame.items.push_back(marker);
         }
     }
 
     void reset() override {
+        (void)editor.stop();
         const EntityId selected = editor.selected;
         scene = makeDemoScene();
         editor.scene = &scene;
@@ -253,7 +261,10 @@ public:
     }
 
 private:
-    Entity* findByName(const std::string& name) { return scene.findByName(name); }
+    Entity* findByName(const std::string& name) {
+        Scene* active = editor.activeScene();
+        return active ? active->findByName(name) : nullptr;
+    }
     void toggleAxis(GizmoAxis axis) {
         editor.gizmoAxis = editor.gizmoAxis == axis ? GizmoAxis::None : axis;
     }
@@ -317,7 +328,7 @@ int main(int argc, char** argv) {
             log::info("Camera: WASD+QE move, hold Right Mouse to look, wheel dolly, Shift fast");
             log::info("Editor: Left click select, drag to move/rotate/scale (1/2/3), X/Y/Z axis, "
                       "F focus, C/V create cube/sphere, Ctrl+D duplicate, Delete removes");
-            log::info("View: Tab edit/play, G grid, F1 wireframe, F2 screenshot, H hierarchy+stats");
+            log::info("View: Tab play/stop (snapshot), P pause/resume, G grid, F1 wireframe, F2 screenshot, H hierarchy+stats");
             log::info("Simulation: Space pause, N step, Up/Down speed, R reset, Esc quit");
             application.run(experiment);
         } // everything is destroyed here

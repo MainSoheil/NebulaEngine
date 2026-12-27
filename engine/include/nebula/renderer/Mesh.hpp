@@ -44,6 +44,9 @@ struct MeshData {
     [[nodiscard]] std::uint64_t id() const { return id_; }
     [[nodiscard]] std::uint64_t version() const { return version_; }
     void touch() { ++version_; }
+    // Deep copy with a fresh id, so the renderer's GPU cache never confuses
+    // the clone with the original (used by edit/play scene snapshots).
+    [[nodiscard]] std::shared_ptr<MeshData> clone() const;
     [[nodiscard]] Bounds bounds() const;
     [[nodiscard]] std::size_t triangleCount() const;
     void computeNormals(); // smooth normals from indexed triangles

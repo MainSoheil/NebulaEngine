@@ -147,6 +147,75 @@ void editorOperations() {
     CHECK(!editor.hierarchyLines().empty());
 }
 
+
+void editPlayIsolation() {
+    Scene scene;
+    Entity& cube = scene.createPrimitive("Cube", {1.0f, 2.0f, 3.0f});
+    cube.material.albedo = {1.0f, 0.0f, 0.0f, 1.0f};
+    Entity& child = scene.createPrimitive("Sphere", {0.0f, 1.0f, 0.0f});
+    CHECK(scene.setParent(child.id, cube.id));
+    const EntityId cubeId = cube.id;
+    const std::size_t authoredVertices = cube.mesh->vertices.size();
+
+    Editor editor;
+    editor.scene = &scene;
+    editor.select(cubeId);
+    CHECK(editor.activeScene() == &scene);
+    CHECK(editor.play());
+    CHECK(!editor.play()); // already playing
+    Scene* runtime = editor.activeScene();
+    CHECK(runtime != nullptr && runtime != &scene);
+    CHECK(runtime->size() == scene.size());
+
+    // Simulate aggressively: move, recolour, edit vertices, spawn, delete.
+    Entity* runtimeCube = runtime->find(cubeId);
+    CHECK(runtimeCube != nullptr);
+    runtimeCube->transform.position = {99.0f, 99.0f, 99.0f};
+    runtimeCube->material.albedo = {0.0f, 1.0f, 0.0f, 1.0f};
+    runtimeCube->mesh->vertices.clear();
+    runtimeCube->mesh->touch();
+    runtime->createPrimitive("Cone", {5.0f, 0.0f, 0.0f});
+    CHECK(runtime->destroy(child.id));
+    runtime->camera.transform.position = {42.0f, 0.0f, 0.0f};
+
+    // Authored scene is untouched in every respect.
+    CHECK(scene.size() == 2);
+    CHECK(nearVec(scene.find(cubeId)->transform.position, {1.0f, 2.0f, 3.0f}));
+    CHECK(near(scene.find(cubeId)->material.albedo.r, 1.0f));
+    CHECK(scene.find(cubeId)->mesh->vertices.size() == authoredVertices);
+    CHECK(scene.find(child.id) != nullptr);
+    CHECK(!near(scene.camera.transform.position.x, 42.0f));
+
+    // Editor mutations are refused during play and pause.
+    CHECK(editor.createPrimitive("Cube") == nullptr);
+    CHECK(!editor.deleteSelected());
+    CHECK(!editor.renameSelected("Nope"));
+    editor.setSelectedPosition({7.0f, 7.0f, 7.0f});
+    CHECK(nearVec(scene.find(cubeId)->transform.position, {1.0f, 2.0f, 3.0f}));
+
+    CHECK(editor.pause());
+    CHECK(editor.isPaused());
+    editor.requestStep();
+    CHECK(editor.consumeStepRequest());
+    CHECK(!editor.consumeStepRequest());
+    CHECK(editor.resume());
+    CHECK(editor.isPlaying());
+
+    CHECK(editor.stop());
+    CHECK(editor.runtime == RuntimeState::Editing);
+    CHECK(editor.activeScene() == &scene);
+    CHECK(editor.selected == cubeId); // selection survives
+    CHECK(scene.size() == 2);
+    CHECK(nearVec(scene.find(cubeId)->transform.position, {1.0f, 2.0f, 3.0f}));
+
+    // Editing works again after stop, and a second play snapshots afresh.
+    editor.setSelectedPosition({2.0f, 2.0f, 3.0f});
+    CHECK(nearVec(scene.find(cubeId)->transform.position, {2.0f, 2.0f, 3.0f}));
+    CHECK(editor.play());
+    CHECK(nearVec(editor.activeScene()->find(cubeId)->transform.position, {2.0f, 2.0f, 3.0f}));
+    CHECK(editor.stop());
+}
+
 void serializationRoundTrip() {
     Scene scene;
     scene.name = "Round Trip";
@@ -204,6 +273,7 @@ int main() {
     lightsReachFrame();
     frustumCulling();
     editorOperations();
+    editPlayIsolation();
     serializationRoundTrip();
     logHistory();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");

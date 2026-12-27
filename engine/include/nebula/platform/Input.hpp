@@ -9,7 +9,7 @@ namespace nebula {
 // so controls survive non-US layouts. Add keys when something needs them.
 enum class Key : std::size_t {
     Escape, Space, Tab, Enter, Delete, Backspace,
-    W, A, S, D, Q, E, F, G, H, N, R, X, Y, Z, C, V,
+    W, A, S, D, Q, E, F, G, H, N, P, R, X, Y, Z, C, V,
     Up, Down, Left, Right,
     Num1, Num2, Num3, Num4,
     Shift, Control, Alt,

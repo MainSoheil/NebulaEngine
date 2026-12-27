@@ -35,6 +35,7 @@ std::optional<Key> toKey(SDL_Scancode code) {
     case SDL_SCANCODE_G: return Key::G;
     case SDL_SCANCODE_H: return Key::H;
     case SDL_SCANCODE_N: return Key::N;
+    case SDL_SCANCODE_P: return Key::P;
     case SDL_SCANCODE_R: return Key::R;
     case SDL_SCANCODE_X: return Key::X;
     case SDL_SCANCODE_Y: return Key::Y;

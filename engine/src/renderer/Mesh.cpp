@@ -31,6 +31,14 @@ void addQuad(MeshData& mesh, glm::vec3 a, glm::vec3 b, glm::vec3 c, glm::vec3 d,
 MeshData::MeshData() : id_(nextMeshId()) {}
 MeshData::MeshData(std::string meshName) : name(std::move(meshName)), id_(nextMeshId()) {}
 
+std::shared_ptr<MeshData> MeshData::clone() const {
+    auto copy = std::make_shared<MeshData>(name); // fresh id from the constructor
+    copy->vertices = vertices;
+    copy->indices = indices;
+    copy->topology = topology;
+    return copy;
+}
+
 Bounds MeshData::bounds() const {
     if (vertices.empty()) return {};
     Bounds result{vertices.front().position, vertices.front().position};

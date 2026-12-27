@@ -3,6 +3,7 @@
 #include "nebula/core/Log.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 
@@ -148,6 +149,28 @@ void Scene::buildFrame(FrameData& frame, float aspect, bool editorMode, EntityId
             frame.lights.push_back(light);
         }
     }
+}
+
+Scene Scene::clone() const {
+    Scene copy;
+    copy.name = name;
+    copy.camera = camera;
+    copy.clearColor = clearColor;
+    copy.ambientLight = ambientLight;
+    copy.fogColor = fogColor;
+    copy.fogDensity = fogDensity;
+    copy.nextId_ = nextId_;
+    std::unordered_map<std::uint64_t, MeshPtr> clonedMeshes;
+    for (const Entity& entity : entities_) {
+        Entity duplicate = entity;
+        if (entity.mesh) {
+            const auto [it, inserted] = clonedMeshes.try_emplace(entity.mesh->id());
+            if (inserted) it->second = entity.mesh->clone();
+            duplicate.mesh = it->second;
+        }
+        copy.entities_.push_back(std::move(duplicate));
+    }
+    return copy;
 }
 
 } // namespace nebula
