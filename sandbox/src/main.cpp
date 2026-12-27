@@ -1,6 +1,13 @@
+// Nebula sandbox: a demo scene plus the keyboard/mouse editor front-end.
+// The editor logic itself lives in nebula/editor/Editor.hpp and is shared with
+// the future ImGui panels; this file only translates input into editor calls.
+
 #include "nebula/core/Application.hpp"
 #include "nebula/core/Experiment.hpp"
 #include "nebula/core/Log.hpp"
+#include "nebula/editor/Editor.hpp"
+#include "nebula/scene/Scene.hpp"
+#include "nebula/scene/SceneSerializer.hpp"
 
 #include <atomic>
 #include <charconv>
@@ -8,33 +15,255 @@
 #include <cstdio>
 #include <exception>
 #include <numbers>
+#include <string>
 #include <string_view>
 
 namespace {
 
-// Cycles the clear colour from a value advanced by the fixed-step simulation,
-// so pause, single step and speed are all visible on screen.
-class PulseExperiment final : public nebula::Experiment {
+using namespace nebula;
+
+Scene makeDemoScene() {
+    Scene scene;
+    scene.name = "Nebula Demo";
+    scene.camera.transform.position = {0.0f, 2.7f, 7.6f};
+    scene.camera.lookAt({0.0f, 0.8f, 0.0f});
+    scene.fogDensity = 0.012f;
+
+    Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
+    ground.name = "Ground";
+    ground.transform.scale = {90.0f, 1.0f, 90.0f};
+    ground.material.albedo = {0.10f, 0.11f, 0.14f, 1.0f};
+    ground.material.roughness = 0.95f;
+
+    Entity& grid = scene.createPrimitive("Grid", {0.0f, 0.01f, 0.0f});
+    grid.material.unlit = true;
+    grid.editorOnly = true;
+
+    Entity& cube = scene.createPrimitive("Cube", {-2.4f, 0.5f, 0.0f});
+    cube.material.albedo = {0.75f, 0.25f, 0.18f, 1.0f};
+    cube.material.roughness = 0.45f;
+
+    Entity& sphere = scene.createPrimitive("Sphere", {-0.8f, 0.5f, 0.0f});
+    sphere.material.albedo = {0.85f, 0.87f, 0.90f, 1.0f};
+    sphere.material.metallic = 1.0f;
+    sphere.material.roughness = 0.18f;
+
+    Entity& cylinder = scene.createPrimitive("Cylinder", {0.8f, 0.5f, 0.0f});
+    cylinder.material.albedo = {0.16f, 0.45f, 0.75f, 1.0f};
+    cylinder.material.roughness = 0.35f;
+
+    Entity& cone = scene.createPrimitive("Cone", {2.4f, 0.5f, 0.0f});
+    cone.material.albedo = {0.20f, 0.65f, 0.35f, 1.0f};
+
+    Entity& glass = scene.createPrimitive("Cube", {0.0f, 0.5f, 2.2f});
+    glass.name = "Glass Cube";
+    glass.material.albedo = {0.35f, 0.65f, 0.95f, 0.35f};
+    glass.material.roughness = 0.08f;
+
+    Entity& glow = scene.createPrimitive("Cube", {-2.4f, 0.35f, 2.2f});
+    glow.name = "Emissive Cube";
+    glow.transform.scale = {0.7f, 0.7f, 0.7f};
+    glow.material.albedo = {0.05f, 0.05f, 0.05f, 1.0f};
+    glow.material.emissive = {1.0f, 0.45f, 0.10f};
+    glow.material.emissiveIntensity = 2.0f;
+
+    // Parent-child demo: the small sphere orbits because its parent rotates.
+    Entity& pivot = scene.create("Orbit Pivot");
+    pivot.transform.position = {2.4f, 1.6f, 2.2f};
+    Entity& orbiter = scene.createPrimitive("Sphere", {1.1f, 0.0f, 0.0f});
+    orbiter.name = "Orbiter";
+    orbiter.transform.scale = {0.45f, 0.45f, 0.45f};
+    orbiter.material.albedo = {0.95f, 0.75f, 0.20f, 1.0f};
+    orbiter.material.metallic = 0.9f;
+    orbiter.material.roughness = 0.25f;
+    (void)scene.setParent(orbiter.id, pivot.id);
+
+    Light sun;
+    sun.type = LightType::Directional;
+    sun.color = {1.0f, 0.95f, 0.85f};
+    sun.intensity = 2.6f;
+    sun.direction = glm::normalize(glm::vec3{-0.45f, -1.0f, -0.35f});
+    scene.createLight("Sun", sun, {0.0f, 8.0f, 0.0f});
+
+    Light lamp;
+    lamp.type = LightType::Point;
+    lamp.color = {1.0f, 0.55f, 0.25f};
+    lamp.intensity = 18.0f;
+    lamp.range = 14.0f;
+    scene.createLight("Orbiting Lamp", lamp, {3.5f, 2.2f, 0.0f});
+
+    Light spot;
+    spot.type = LightType::Spot;
+    spot.color = {0.55f, 0.75f, 1.0f};
+    spot.intensity = 60.0f;
+    spot.range = 25.0f;
+    spot.direction = glm::normalize(glm::vec3{0.15f, -1.0f, 0.25f});
+    scene.createLight("Spot", spot, {-3.0f, 6.0f, -2.0f});
+    return scene;
+}
+
+class SandboxExperiment final : public Experiment {
 public:
+    Application* app = nullptr;
+    Scene scene = makeDemoScene();
+    Editor editor;
+    std::string screenshotAtStart;
+
+    SandboxExperiment() { editor.scene = &scene; }
+
     void fixedUpdate(double dt) override {
-        previousPhase_ = phase_;
-        phase_ += dt * 0.15; // cycles per simulated second
+        time_ += dt;
+        if (Entity* pivot = findByName("Orbit Pivot")) {
+            const glm::quat turn =
+                glm::angleAxis(static_cast<float>(dt * 0.9), glm::vec3{0.0f, 1.0f, 0.0f});
+            pivot->transform.rotation = glm::normalize(turn * pivot->transform.rotation);
+        }
+        if (Entity* lamp = findByName("Orbiting Lamp")) {
+            lamp->transform.position = {std::cos(time_ * 0.6) * 3.5f, 2.2f,
+                                        std::sin(time_ * 0.6) * 3.5f};
+        }
     }
 
-    void render(nebula::FrameData& frame, double alpha) override {
-        const double phase = std::lerp(previousPhase_, phase_, alpha);
-        const auto channel = [phase](double offset) {
-            const double wave = std::sin(2.0 * std::numbers::pi * (phase + offset));
-            return static_cast<float>(0.08 + 0.07 * wave);
-        };
-        frame.clearColor = {channel(0.0), channel(0.33), channel(0.67), 1.0f};
+    void update(const Input& input, double frameSeconds) override {
+        const float dt = static_cast<float>(frameSeconds);
+        Camera& camera = scene.camera;
+
+        // --- camera -------------------------------------------------------
+        const float speed = (input.isDown(Key::Shift) ? 14.0f : 4.5f) * dt;
+        glm::vec3 move{0.0f};
+        if (input.isDown(Key::W)) move.z -= 1.0f;
+        if (input.isDown(Key::S)) move.z += 1.0f;
+        if (input.isDown(Key::A)) move.x -= 1.0f;
+        if (input.isDown(Key::D) && !input.isDown(Key::Control)) move.x += 1.0f;
+        if (input.isDown(Key::E)) move.y += 1.0f;
+        if (input.isDown(Key::Q)) move.y -= 1.0f;
+        if (glm::length(move) > 0.0f) camera.moveLocal(glm::normalize(move) * speed);
+        if (input.mouseDown(MouseButton::Right)) {
+            camera.rotate(-input.mouseDeltaX() * 0.12f, -input.mouseDeltaY() * 0.12f);
+        }
+        if (input.wheelDelta() != 0.0f) camera.moveLocal({0.0f, 0.0f, -input.wheelDelta() * 0.6f});
+        if (app && input.mousePressed(MouseButton::Right)) app->setRelativeMouse(true);
+        if (app && !input.mouseDown(MouseButton::Right) && wasLooking_) app->setRelativeMouse(false);
+        wasLooking_ = input.mouseDown(MouseButton::Right);
+
+        // --- editor mode / view ------------------------------------------
+        if (input.wasPressed(Key::Tab)) {
+            editor.runtime = editor.runtime == RuntimeState::Editing ? RuntimeState::Playing
+                                                                     : RuntimeState::Editing;
+            log::info("Editor: {} mode", editor.runtime == RuntimeState::Editing ? "edit" : "play");
+        }
+        if (input.wasPressed(Key::G)) editor.showGrid = !editor.showGrid;
+        if (input.wasPressed(Key::F1)) editor.wireframe = !editor.wireframe;
+        if (input.wasPressed(Key::F2) && app) app->requestScreenshot("nebula-screenshot.ppm");
+        if (input.wasPressed(Key::H)) {
+            log::info("Scene hierarchy:");
+            for (const std::string& line : editor.hierarchyLines()) log::info("  {}", line);
+            const RenderStats stats = app ? app->renderStats() : RenderStats{};
+            log::info("Stats: {} draws, {} triangles, {} culled, {} lights, {} GPU meshes",
+                      stats.drawCalls, stats.triangles, stats.culledItems, stats.activeLights,
+                      stats.loadedMeshes);
+        }
+
+        // --- selection and gizmos ----------------------------------------
+        if (input.wasPressed(Key::Num1)) editor.gizmoMode = GizmoMode::Translate;
+        if (input.wasPressed(Key::Num2)) editor.gizmoMode = GizmoMode::Rotate;
+        if (input.wasPressed(Key::Num3)) editor.gizmoMode = GizmoMode::Scale;
+        if (input.wasPressed(Key::X)) toggleAxis(GizmoAxis::X);
+        if (input.wasPressed(Key::Y)) toggleAxis(GizmoAxis::Y);
+        if (input.wasPressed(Key::Z)) toggleAxis(GizmoAxis::Z);
+        if (input.wasPressed(Key::F)) editor.focusCameraOnSelected();
+        if (input.wasPressed(Key::Delete)) editor.deleteSelected();
+        if (input.isDown(Key::Control) && input.wasPressed(Key::D)) editor.duplicateSelected();
+        if (input.wasPressed(Key::C)) editor.createPrimitive("Cube");
+        if (input.wasPressed(Key::V)) editor.createPrimitive("Sphere");
+        if (input.wasPressed(Key::Left)) editor.nudgeSelected({-0.25f, 0.0f, 0.0f});
+        if (input.wasPressed(Key::Right)) editor.nudgeSelected({0.25f, 0.0f, 0.0f});
+
+        // Left mouse: click picks, drag manipulates the selection.
+        if (input.mousePressed(MouseButton::Left)) {
+            dragging_ = false;
+            dragDistance_ = 0.0f;
+        }
+        if (input.mouseDown(MouseButton::Left) && editor.selected != kNoEntity) {
+            dragDistance_ += std::abs(input.mouseDeltaX()) + std::abs(input.mouseDeltaY());
+            if (dragDistance_ > 4.0f) {
+                dragging_ = true;
+                const float distance =
+                    glm::length(camera.transform.position - scene.worldPosition(editor.selected));
+                editor.gizmoDrag({input.mouseDeltaX(), input.mouseDeltaY()},
+                                 camera.transform.right(), camera.transform.up(),
+                                 distance * 0.0016f);
+            }
+        }
+        if (!input.mouseDown(MouseButton::Left) && wasLeftDown_ && !dragging_ && app) {
+            const Extent size = app->windowSize();
+            if (size.width > 0 && size.height > 0) {
+                const glm::vec2 ndc{input.mouseX() / static_cast<float>(size.width) * 2.0f - 1.0f,
+                                    1.0f - input.mouseY() / static_cast<float>(size.height) * 2.0f};
+                const float aspect = static_cast<float>(size.width) / static_cast<float>(size.height);
+                if (editor.pickAndSelect(ndc, aspect)) {
+                    if (const Entity* entity = editor.selectedEntity())
+                        log::info("Selected '{}' at ({:.2f}, {:.2f}, {:.2f})", entity->name,
+                                  entity->transform.position.x, entity->transform.position.y,
+                                  entity->transform.position.z);
+                }
+            }
+        }
+        wasLeftDown_ = input.mouseDown(MouseButton::Left);
+
+        if (!screenshotAtStart.empty() && app) {
+            app->requestScreenshot(screenshotAtStart);
+            screenshotAtStart.clear();
+        }
     }
 
-    void reset() override { previousPhase_ = phase_ = 0.0; }
+    void render(FrameData& frame, double /*alpha*/) override {
+        float aspect = 16.0f / 9.0f;
+        if (app) {
+            const Extent size = app->pixelSize();
+            if (size.height > 0) aspect = static_cast<float>(size.width) / static_cast<float>(size.height);
+        }
+        const bool editing = editor.runtime == RuntimeState::Editing;
+        scene.buildFrame(frame, aspect, editing, editor.selected);
+        frame.wireframe = editor.wireframe;
+        if (!editor.showGrid) {
+            std::erase_if(frame.items, [](const DrawItem& item) {
+                return item.mesh && item.mesh->name == "Grid";
+            });
+        }
+        // Axes marker on the selection, drawn unlit on top of the scene list.
+        if (editing && editor.selected != kNoEntity) {
+            if (!axes_) {
+                axes_ = makeAxes(1.2f);
+            }
+            DrawItem marker;
+            marker.mesh = axes_;
+            marker.model = glm::translate(glm::mat4{1.0f}, scene.worldPosition(editor.selected));
+            marker.material.unlit = true;
+            frame.items.push_back(marker);
+        }
+    }
+
+    void reset() override {
+        const EntityId selected = editor.selected;
+        scene = makeDemoScene();
+        editor.scene = &scene;
+        editor.selected = selected;
+        time_ = 0.0;
+    }
 
 private:
-    double previousPhase_ = 0.0;
-    double phase_ = 0.0;
+    Entity* findByName(const std::string& name) { return scene.findByName(name); }
+    void toggleAxis(GizmoAxis axis) {
+        editor.gizmoAxis = editor.gizmoAxis == axis ? GizmoAxis::None : axis;
+    }
+
+    double time_ = 0.0;
+    bool wasLooking_ = false;
+    bool wasLeftDown_ = false;
+    bool dragging_ = false;
+    float dragDistance_ = 0.0f;
+    MeshPtr axes_;
 };
 
 } // namespace
@@ -43,36 +272,64 @@ int main(int argc, char** argv) {
     // Declared outside the try block: validation errors during shutdown count too.
     std::atomic<std::uint32_t> validationErrors{0};
     try {
-        nebula::ApplicationConfig config;
+        ApplicationConfig config;
         config.renderer.validationErrors = &validationErrors;
+        std::string scenePath;
+        std::string screenshotPath;
 
-        // --frames N : run N frames and exit (smoke test).
+        // --frames N      run N frames and exit (smoke test)
+        // --screenshot P  save the first frame as a PPM image
+        // --scene P       load a .nebula scene file instead of the demo
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
-            if (argument != "--frames" ||
-                std::from_chars(value.data(), value.data() + value.size(), config.maxFrames).ec !=
-                    std::errc{}) {
-                std::fputs("Usage: nebula_sandbox [--frames N]\n", stderr);
+            bool ok = !value.empty();
+            if (argument == "--frames") {
+                ok = std::from_chars(value.data(), value.data() + value.size(), config.maxFrames)
+                         .ec == std::errc{};
+            } else if (argument == "--screenshot") {
+                screenshotPath = value;
+            } else if (argument == "--scene") {
+                scenePath = value;
+            } else {
+                ok = false;
+            }
+            if (!ok) {
+                std::fputs("Usage: nebula_sandbox [--frames N] [--screenshot path.ppm] "
+                           "[--scene path.nebula]\n",
+                           stderr);
                 return 1;
             }
             ++i;
         }
 
         {
-            nebula::Application application{config};
-            PulseExperiment experiment;
+            Application application{config};
+            SandboxExperiment experiment;
+            experiment.app = &application;
+            experiment.screenshotAtStart = screenshotPath;
+            if (!scenePath.empty()) {
+                experiment.scene = loadScene(scenePath);
+                experiment.editor.scene = &experiment.scene;
+                log::info("Loaded scene '{}' ({} entities)", experiment.scene.name,
+                          experiment.scene.size());
+            }
+            log::info("Camera: WASD+QE move, hold Right Mouse to look, wheel dolly, Shift fast");
+            log::info("Editor: Left click select, drag to move/rotate/scale (1/2/3), X/Y/Z axis, "
+                      "F focus, C/V create cube/sphere, Ctrl+D duplicate, Delete removes");
+            log::info("View: Tab edit/play, G grid, F1 wireframe, F2 screenshot, H hierarchy+stats");
+            log::info("Simulation: Space pause, N step, Up/Down speed, R reset, Esc quit");
             application.run(experiment);
         } // everything is destroyed here
     } catch (const std::exception& e) {
-        nebula::log::error("Fatal: {}", e.what());
+        log::error("Fatal: {}", e.what());
         return 1;
     }
 
     if (const auto count = validationErrors.load(); count != 0) {
-        nebula::log::error("{} Vulkan validation error(s)", count);
+        log::error("{} Vulkan validation error(s)", count);
         return 2;
     }
-    nebula::log::info("Clean shutdown");
+    log::info("Clean shutdown");
     return 0;
 }

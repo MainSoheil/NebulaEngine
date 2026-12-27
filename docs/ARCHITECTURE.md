@@ -1,18 +1,24 @@
-# Architecture (as of milestone 1)
+# Architecture (as of version 0.2)
 
 ## Modules and dependencies
 
 ```
 sandbox ──> core (Application, Experiment, FixedTimestep, Log)
               ├──> platform (Window, Input)           SDL3 lives here
-              └──> renderer (Renderer, FrameData)     Vulkan lives here
+              ├──> scene (Scene, Entity, Camera, Transform, serializer)
+              ├──> editor (Editor: selection, picking, gizmos)
+              └──> renderer (Renderer, FrameData, Mesh, Material, Light)
 renderer ──> platform/sdl/VulkanBridge                the one SDL <-> Vulkan seam
+scene ──buildFrame()──> FrameData ──> renderer        plain data, no Vulkan/SDL
 ```
 
 - `nebula_engine` links SDL3 and Vulkan **PRIVATE**, so the sandbox cannot include them.
-- `FrameData` is the contract between your code and the renderer. It holds GLM types only.
-- `FixedTimestep` is pure logic and unit-tested.
-- Scene and physics modules do not exist yet.
+- `FrameData` is the contract between scene/physics code and the renderer:
+  draw items (mesh + model matrix + material), lights, camera, fog. GLM types only.
+- `FixedTimestep`, scene, editor logic, frustum culling and serialization are
+  pure logic and unit-tested without a GPU.
+- Physics does not exist yet; it will plug into `fixedUpdate` and stay
+  renderer-free.
 
 ## Application lifecycle
 
@@ -47,6 +53,10 @@ Physics will plug into step 3 and must not include renderer headers.
 | Image views | how an image is accessed | `Swapchain` |
 | Command pool / buffer | memory for, and a recorded list of, GPU commands | one per frame in flight |
 | Semaphores, fence | ordering (below) | per frame or per image |
+| Depth image/view | per-frame depth attachment | one per frame in flight, rebuilt on resize |
+| Uniform buffer + descriptor set | camera/lights/fog for the frame | one per frame in flight, host-mapped |
+| Pipelines (opaque/transparent/wireframe/line) | fixed GPU state + shaders | rebuilt if swapchain format changes |
+| GPU mesh cache | vertex/index buffers per MeshData id+version | renderer, until shutdown |
 
 All are `vk::raii` objects. **Member order is destruction order**, so do not reorder
 members without thinking about it.
@@ -60,9 +70,13 @@ function), the instance extensions this window system needs, and the `VkSurfaceK
 ## How a frame reaches the GPU
 
 `record()` does not execute anything. It writes commands into a command buffer:
-change the image layout, begin rendering (which clears), end rendering, change the layout
-for presentation. `submit2` hands the buffer to the queue; the GPU runs it later.
-`presentKHR` then asks for the image to be shown.
+transition colour+depth, begin rendering (clear), set viewport (negative height:
+the single Y-flip), bind descriptor set, then per visible item bind pipeline,
+push constants (model + material), bind buffers, draw. Opaque first,
+transparent sorted back-to-front; frustum-culled items never record. End
+rendering, transition for presentation. `submit2` hands the buffer to the
+queue; `presentKHR` asks for the image to be shown. Shaders are GLSL compiled
+by CMake (`glslc`) and embedded as SPIR-V arrays (ADR 0003).
 
 ## Synchronization
 
@@ -98,7 +112,9 @@ In effect now:
 - Colours are linear RGB; the sRGB swapchain encodes them.
 - `GLM_FORCE_RADIANS`, `GLM_FORCE_DEPTH_ZERO_TO_ONE`, set once in CMake.
 
-Decided, applied when geometry arrives (milestone 3):
 - Right-handed world: **+X right, +Y up, -Z forward**. 1 unit = 1 metre.
 - Vulkan's clip space has +Y down. Flip once, with a negative viewport height, and
-  nowhere else (not in matrices or shaders).
+  nowhere else (not in matrices or shaders). Front face is counter-clockwise
+  under that flip.
+- Materials/lights are linear-space PBR (GGX + Lambert); max 8 lights/frame.
+- Editor logic (`nebula::Editor`) is UI-free; front-ends bind to it (ADR 0002).

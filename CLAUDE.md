@@ -6,11 +6,19 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 ## Build
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
+Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
+Current version 0.2: scene/entities, primitives, PBR materials, 3 light types,
+editor core, serialization, stats, screenshots. Next: textures (M3), ImGui
+panels (M4) — see docs/ROADMAP.md. Tutorial: docs/tutorial/.
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.
   `VulkanBridge` is the sole file knowing both. Public headers include neither.
-- Physics and scene code never depend on Vulkan or SDL.
+- Physics, scene and editor code never depend on Vulkan or SDL; they meet the
+  renderer only through FrameData. Editor operations land in nebula::Editor
+  with a test before any UI binds to them (ADR 0002).
+- Shaders: edit assets/shaders/*.vert|frag; CMake compiles+embeds SPIR-V.
+  Keep FrameUniform/PushConstants layouts in sync with GLSL (static_asserts).
 - Never link the Vulkan loader. No direct `vk*()` calls (`VK_NO_PROTOTYPES`).
 - Use `vk::raii` for ownership and designated initializers for Vulkan structs.
 - No `waitIdle` in the per-frame path. Fix every validation message.

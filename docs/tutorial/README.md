@@ -1,0 +1,17 @@
+# Nebula Tutorial & Developer Guide
+
+Read in order; each part builds on the previous one and only describes
+features that exist in the current code (version 0.2).
+
+1. [Introduction](01-introduction.md) — what Nebula is and how a frame flows.
+2. [Installation & setup](02-setup.md) — Windows/MinGW and Linux builds.
+3. [Architecture](03-architecture.md) — modules, ownership, conventions.
+4. [Your first 3D application](04-first-app.md) — complete working program.
+5. [Working with 3D objects](05-objects.md) — vectors, transforms, cameras, meshes.
+6. [Materials, textures & shaders](06-materials-shaders.md) — PBR model, GLSL, pipeline.
+7. [Scene management](07-scenes.md) — entities, hierarchy, scene files.
+8. [Using the editor](08-editor.md) — controls, gizmos, picking, runtime modes.
+9. [Extending Nebula](09-extending.md) — new meshes, materials, systems, panels.
+10. [Debugging & performance](10-debugging.md) — logging, stats, validation, screenshots.
+11. [Advanced topics](11-advanced.md) — synchronization, culling, transparency, fog.
+12. [API reference & roadmap](12-api-roadmap.md) — public API at a glance, limitations.
