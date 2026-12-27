@@ -45,15 +45,16 @@ struct FrameUniform {
 };
 static_assert(sizeof(FrameUniform) == 704);
 
-// Must match the push-constant block in the shaders. 112 of the guaranteed
-// 128 bytes.
+// Must match the push-constant block in the shaders. Exactly the guaranteed
+// 128 bytes; anything more must move into a uniform buffer.
 struct PushConstants {
     glm::mat4 model{1.0f};
     glm::vec4 albedo{1.0f};
     glm::vec4 emissive{0.0f};
-    glm::vec4 params{0.0f}; // roughness, metallic, unlit, selected
+    glm::vec4 params{0.0f};   // roughness, metallic, unlit, selected
+    glm::vec4 uvParams{1.0f, 1.0f, 1.0f, 1.0f}; // uv scale, normal scale, AO strength
 };
-static_assert(sizeof(PushConstants) == 112);
+static_assert(sizeof(PushConstants) == 128);
 
 // A GPU buffer plus the memory backing it. Vulkan separates the two: the
 // buffer describes size/usage, the memory is the actual allocation.
@@ -99,7 +100,8 @@ void transition(const vk::raii::CommandBuffer& commands, vk::Image image,
                 vk::ImageLayout from, vk::ImageLayout to,
                 vk::PipelineStageFlags2 srcStage, vk::AccessFlags2 srcAccess,
                 vk::PipelineStageFlags2 dstStage, vk::AccessFlags2 dstAccess,
-                vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
+                vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor,
+                std::uint32_t mipLevels = 1) {
     const vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = srcStage,
         .srcAccessMask = srcAccess,
@@ -110,7 +112,7 @@ void transition(const vk::raii::CommandBuffer& commands, vk::Image image,
         .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
         .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
         .image = image,
-        .subresourceRange = {aspect, 0, 1, 0, 1},
+        .subresourceRange = {aspect, 0, mipLevels, 0, 1},
     };
     commands.pipelineBarrier2(
         vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
@@ -123,6 +125,17 @@ struct GpuMesh {
     GpuBuffer indices;
     std::uint32_t vertexCount = 0;
     std::uint32_t indexCount = 0;
+};
+
+// A GPU texture: image + backing memory + view. The sampler is shared by
+// all textures (one filtering/wrapping policy for now), so it lives on Impl.
+struct GpuTexture {
+    TexturePtr source; // keeps CPU pixels alive; version detects edits
+    std::uint64_t version = 0;
+    vk::raii::Image image{nullptr};
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::ImageView view{nullptr};
+    std::size_t bytes = 0; // approximate, including the mip chain
 };
 
 // Resources the CPU must not touch until the GPU has finished that frame.
@@ -150,6 +163,8 @@ struct Renderer::Impl {
           context(targetWindow, config.validation, config.validationErrors) {
         depthFormat = chooseDepthFormat();
         createDescriptorLayout();
+        createSampler();
+        createFallbackTextures();
         const auto& device = context.device();
         for (auto& frame : frames) {
             frame.pool = vk::raii::CommandPool(
@@ -203,8 +218,12 @@ struct Renderer::Impl {
         throw std::runtime_error("GPU supports no depth attachment format");
     }
 
+    // Two descriptor sets: set 0 is per-frame (camera/lights uniform, one
+    // per frame in flight), set 1 is per-material (six texture maps, cached
+    // by the combination of texture ids). Splitting them means changing
+    // material never rebinds frame data and vice versa.
     void createDescriptorLayout() {
-        const vk::DescriptorSetLayoutBinding binding{
+        const vk::DescriptorSetLayoutBinding frameBinding{
             .binding = 0,
             .descriptorType = vk::DescriptorType::eUniformBuffer,
             .descriptorCount = 1,
@@ -212,24 +231,90 @@ struct Renderer::Impl {
         };
         descriptorLayout = vk::raii::DescriptorSetLayout(
             context.device(),
-            vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1, .pBindings = &binding});
-        const vk::DescriptorPoolSize poolSize{.type = vk::DescriptorType::eUniformBuffer,
-                                              .descriptorCount = kFramesInFlight};
+            vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1, .pBindings = &frameBinding});
+        const vk::DescriptorPoolSize framePoolSize{.type = vk::DescriptorType::eUniformBuffer,
+                                                   .descriptorCount = kFramesInFlight};
         descriptorPool = vk::raii::DescriptorPool(
             context.device(),
             vk::DescriptorPoolCreateInfo{.maxSets = kFramesInFlight,
                                          .poolSizeCount = 1,
-                                         .pPoolSizes = &poolSize});
+                                         .pPoolSizes = &framePoolSize});
+
+        std::array<vk::DescriptorSetLayoutBinding, 6> materialBindings{};
+        for (std::uint32_t i = 0; i < materialBindings.size(); ++i) {
+            materialBindings[i] = {.binding = i,
+                                   .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                                   .descriptorCount = 1,
+                                   .stageFlags = vk::ShaderStageFlagBits::eFragment};
+        }
+        materialLayout = vk::raii::DescriptorSetLayout(
+            context.device(),
+            vk::DescriptorSetLayoutCreateInfo{
+                .bindingCount = static_cast<std::uint32_t>(materialBindings.size()),
+                .pBindings = materialBindings.data()});
+        // Material sets are allocated on demand and freed individually when
+        // evicted, hence eFreeDescriptorSet. 512 distinct material/texture
+        // combinations is far beyond Nebula's current scale; hitting the cap
+        // logs an error and falls back to the default material set.
+        constexpr std::uint32_t kMaxMaterialSets = 512;
+        const vk::DescriptorPoolSize materialPoolSize{
+            .type = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = kMaxMaterialSets * 6};
+        materialPool = vk::raii::DescriptorPool(
+            context.device(),
+            vk::DescriptorPoolCreateInfo{.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+                                         .maxSets = kMaxMaterialSets,
+                                         .poolSizeCount = 1,
+                                         .pPoolSizes = &materialPoolSize});
+
+        const std::array setLayouts{*descriptorLayout, *materialLayout};
         const vk::PushConstantRange pushRange{
             .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
             .offset = 0,
             .size = sizeof(PushConstants)};
         pipelineLayout = vk::raii::PipelineLayout(
             context.device(),
-            vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
-                                         .pSetLayouts = &*descriptorLayout,
+            vk::PipelineLayoutCreateInfo{.setLayoutCount = 2,
+                                         .pSetLayouts = setLayouts.data(),
                                          .pushConstantRangeCount = 1,
                                          .pPushConstantRanges = &pushRange});
+    }
+
+    void createSampler() {
+        // One shared sampler: trilinear filtering, Repeat wrapping (tiling
+        // textures), anisotropy when the GPU offers it. Per-texture sampler
+        // settings can join when a real asset needs clamp-to-edge.
+        const float anisotropy = std::min(8.0f, context.maxAnisotropy());
+        sampler = vk::raii::Sampler(
+            context.device(),
+            vk::SamplerCreateInfo{
+                .magFilter = vk::Filter::eLinear,
+                .minFilter = vk::Filter::eLinear,
+                .mipmapMode = vk::SamplerMipmapMode::eLinear,
+                .addressModeU = vk::SamplerAddressMode::eRepeat,
+                .addressModeV = vk::SamplerAddressMode::eRepeat,
+                .addressModeW = vk::SamplerAddressMode::eRepeat,
+                .anisotropyEnable = anisotropy > 1.0f ? vk::True : vk::False,
+                .maxAnisotropy = anisotropy,
+                .maxLod = vk::LodClampNone,
+            });
+        log::info("Renderer: texture sampler anisotropy {:.0f}x", std::max(anisotropy, 1.0f));
+    }
+
+    // Neutral 1x1 textures bound wherever a material has no map, so the
+    // shader always samples all six bindings with no branches.
+    void createFallbackTextures() {
+        fallbackWhite = makeSolidTexture("fallback-white", {1.0f, 1.0f, 1.0f, 1.0f},
+                                         TextureColorSpace::Srgb);
+        fallbackWhiteLinear = makeSolidTexture("fallback-white-linear", {1.0f, 1.0f, 1.0f, 1.0f},
+                                               TextureColorSpace::Linear);
+        fallbackNormal = makeSolidTexture("fallback-flat-normal",
+                                          {0.5f, 0.5f, 1.0f, 1.0f}, TextureColorSpace::Linear);
+        fallbackBlack = makeSolidTexture("fallback-black", {0.0f, 0.0f, 0.0f, 1.0f},
+                                         TextureColorSpace::Srgb);
+        for (const TexturePtr& fallback :
+             {fallbackWhite, fallbackWhiteLinear, fallbackNormal, fallbackBlack})
+            (void)gpuTexture(fallback);
     }
 
     vk::raii::ShaderModule shaderModule(const std::uint32_t* code, std::size_t bytes) const {
@@ -413,6 +498,218 @@ struct Renderer::Impl {
         return meshCache.emplace(mesh->id(), std::move(gpu)).first->second;
     }
 
+
+    // Upload a texture: staging buffer -> device-local image -> mip chain ->
+    // shader-read layout. Runs synchronously (runOnce) like mesh uploads;
+    // called before recording, never during it.
+    const GpuTexture& gpuTexture(const TexturePtr& texture) {
+        const auto it = textureCache.find(texture->id());
+        if (it != textureCache.end() && it->second.version == texture->version())
+            return it->second;
+        if (it != textureCache.end()) {
+            context.device().waitIdle(); // previous frames may still sample it
+            textureCache.erase(it);
+            materialSets.clear(); // sets may reference the destroyed view
+        }
+        texture->validate();
+        using Stage = vk::PipelineStageFlagBits2;
+        using Access = vk::AccessFlagBits2;
+        // Colour maps decode sRGB->linear in hardware; data maps must not.
+        const vk::Format format = texture->colorSpace == TextureColorSpace::Srgb
+                                      ? vk::Format::eR8G8B8A8Srgb
+                                      : vk::Format::eR8G8B8A8Unorm;
+        std::uint32_t mipLevels = 1;
+        const auto formatProperties = context.physicalDevice().getFormatProperties(format);
+        const bool canBlit = (formatProperties.optimalTilingFeatures &
+                              vk::FormatFeatureFlagBits::eSampledImageFilterLinear) !=
+                             vk::FormatFeatureFlags{};
+        if (canBlit) {
+            std::uint32_t extent = std::max(texture->width, texture->height);
+            while (extent > 1) {
+                extent /= 2;
+                ++mipLevels;
+            }
+        }
+
+        GpuTexture gpu;
+        gpu.source = texture;
+        gpu.version = texture->version();
+        gpu.bytes = texture->byteSize() * 4 / 3; // mip chain adds ~1/3
+        gpu.image = vk::raii::Image(
+            context.device(),
+            vk::ImageCreateInfo{.imageType = vk::ImageType::e2D,
+                                .format = format,
+                                .extent = {texture->width, texture->height, 1},
+                                .mipLevels = mipLevels,
+                                .arrayLayers = 1,
+                                .samples = vk::SampleCountFlagBits::e1,
+                                .tiling = vk::ImageTiling::eOptimal,
+                                .usage = vk::ImageUsageFlagBits::eTransferDst |
+                                         vk::ImageUsageFlagBits::eTransferSrc |
+                                         vk::ImageUsageFlagBits::eSampled,
+                                .sharingMode = vk::SharingMode::eExclusive});
+        const auto requirements = gpu.image.getMemoryRequirements();
+        gpu.memory = vk::raii::DeviceMemory(
+            context.device(),
+            vk::MemoryAllocateInfo{
+                .allocationSize = requirements.size,
+                .memoryTypeIndex = findMemoryType(context.physicalDevice(),
+                                                  requirements.memoryTypeBits,
+                                                  vk::MemoryPropertyFlagBits::eDeviceLocal)});
+        gpu.image.bindMemory(*gpu.memory, 0);
+
+        GpuBuffer staging = createBuffer(
+            context, static_cast<vk::DeviceSize>(texture->byteSize()),
+            vk::BufferUsageFlagBits::eTransferSrc,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        void* mapped = staging.memory.mapMemory(0, texture->byteSize());
+        std::memcpy(mapped, texture->pixels.data(), texture->byteSize());
+        staging.memory.unmapMemory();
+
+        runOnce([&](const vk::raii::CommandBuffer& commands) {
+            transition(commands, *gpu.image, vk::ImageLayout::eUndefined,
+                       vk::ImageLayout::eTransferDstOptimal, Stage::eTopOfPipe, Access::eNone,
+                       Stage::eTransfer, Access::eTransferWrite,
+                       vk::ImageAspectFlagBits::eColor, mipLevels);
+            commands.copyBufferToImage(
+                *staging.buffer, *gpu.image, vk::ImageLayout::eTransferDstOptimal,
+                vk::BufferImageCopy{
+                    .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .imageExtent = {texture->width, texture->height, 1}});
+        });
+        // Mip generation needs per-level barriers, so it is its own
+        // submission (generateMipmaps) for clarity.
+        if (mipLevels > 1) generateMipmaps(gpu, texture, mipLevels);
+        else {
+            runOnce([&](const vk::raii::CommandBuffer& commands) {
+                transition(commands, *gpu.image, vk::ImageLayout::eTransferDstOptimal,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eTransfer,
+                           Access::eTransferWrite, Stage::eFragmentShader,
+                           Access::eShaderSampledRead);
+            });
+        }
+
+        gpu.view = vk::raii::ImageView(
+            context.device(),
+            vk::ImageViewCreateInfo{.image = *gpu.image,
+                                    .viewType = vk::ImageViewType::e2D,
+                                    .format = format,
+                                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0,
+                                                         mipLevels, 0, 1}});
+        log::debug("Renderer: uploaded texture '{}' ({}x{}, {} mips, {})", texture->name,
+                   texture->width, texture->height, mipLevels,
+                   texture->colorSpace == TextureColorSpace::Srgb ? "sRGB" : "linear");
+        return textureCache.emplace(texture->id(), std::move(gpu)).first->second;
+    }
+
+    void generateMipmaps(GpuTexture& gpu, const TexturePtr& texture, std::uint32_t mipLevels) {
+        using Stage = vk::PipelineStageFlagBits2;
+        using Access = vk::AccessFlagBits2;
+        // Base level is in TransferDst with the uploaded pixels; every other
+        // level is still Undefined. Walk down the chain: level i-1 becomes
+        // the blit source, then shader-read; the last level goes straight
+        // from blit destination to shader-read.
+        runOnce([&](const vk::raii::CommandBuffer& commands) {
+            std::int32_t width = static_cast<std::int32_t>(texture->width);
+            std::int32_t height = static_cast<std::int32_t>(texture->height);
+            for (std::uint32_t level = 1; level < mipLevels; ++level) {
+                const std::int32_t nextWidth = std::max(width / 2, 1);
+                const std::int32_t nextHeight = std::max(height / 2, 1);
+                transitionLevel(commands, *gpu.image, level - 1,
+                                vk::ImageLayout::eTransferDstOptimal,
+                                vk::ImageLayout::eTransferSrcOptimal, Stage::eTransfer,
+                                Access::eTransferWrite, Stage::eTransfer,
+                                Access::eTransferRead);
+                const vk::ImageBlit blit{
+                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, level - 1, 0, 1},
+                    .srcOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{width, height, 1}},
+                    .dstSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
+                    .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+                                                     vk::Offset3D{nextWidth, nextHeight, 1}}};
+                commands.blitImage(*gpu.image, vk::ImageLayout::eTransferSrcOptimal, *gpu.image,
+                                   vk::ImageLayout::eTransferDstOptimal, blit,
+                                   vk::Filter::eLinear);
+                transitionLevel(commands, *gpu.image, level - 1,
+                                vk::ImageLayout::eTransferSrcOptimal,
+                                vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eTransfer,
+                                Access::eTransferRead, Stage::eFragmentShader,
+                                Access::eShaderSampledRead);
+                width = nextWidth;
+                height = nextHeight;
+            }
+            transitionLevel(commands, *gpu.image, mipLevels - 1,
+                            vk::ImageLayout::eTransferDstOptimal,
+                            vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eTransfer,
+                            Access::eTransferWrite, Stage::eFragmentShader,
+                            Access::eShaderSampledRead);
+        });
+    }
+
+    static void transitionLevel(const vk::raii::CommandBuffer& commands, vk::Image image,
+                                std::uint32_t level, vk::ImageLayout from, vk::ImageLayout to,
+                                vk::PipelineStageFlags2 srcStage, vk::AccessFlags2 srcAccess,
+                                vk::PipelineStageFlags2 dstStage, vk::AccessFlags2 dstAccess) {
+        const vk::ImageMemoryBarrier2 barrier{
+            .srcStageMask = srcStage,
+            .srcAccessMask = srcAccess,
+            .dstStageMask = dstStage,
+            .dstAccessMask = dstAccess,
+            .oldLayout = from,
+            .newLayout = to,
+            .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+            .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+            .image = image,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, level, 1, 0, 1},
+        };
+        commands.pipelineBarrier2(
+            vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+    }
+
+    // Descriptor set for a material's six maps, cached by texture identity.
+    // Null maps resolve to the neutral fallbacks.
+    vk::DescriptorSet materialSet(const Material& material) {
+        const std::array<const TexturePtr*, 6> maps{
+            material.baseColorMap ? &material.baseColorMap : &fallbackWhite,
+            material.normalMap ? &material.normalMap : &fallbackNormal,
+            material.roughnessMap ? &material.roughnessMap : &fallbackWhiteLinear,
+            material.metallicMap ? &material.metallicMap : &fallbackWhiteLinear,
+            material.aoMap ? &material.aoMap : &fallbackWhiteLinear,
+            material.emissiveMap ? &material.emissiveMap : &fallbackBlack,
+        };
+        std::string key;
+        for (const TexturePtr* map : maps)
+            key += std::format("{}:{};", (*map)->id(), (*map)->version());
+        if (const auto it = materialSets.find(key); it != materialSets.end())
+            return *it->second;
+        try {
+            auto sets = vk::raii::DescriptorSets(
+                context.device(),
+                vk::DescriptorSetAllocateInfo{.descriptorPool = *materialPool,
+                                              .descriptorSetCount = 1,
+                                              .pSetLayouts = &*materialLayout});
+            vk::raii::DescriptorSet set = std::move(sets.front());
+            std::array<vk::DescriptorImageInfo, 6> images{};
+            std::array<vk::WriteDescriptorSet, 6> writes{};
+            for (std::uint32_t i = 0; i < 6; ++i) {
+                images[i] = {.sampler = *sampler,
+                             .imageView = *gpuTexture(*maps[i]).view,
+                             .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+                writes[i] = {.dstSet = *set,
+                             .dstBinding = i,
+                             .descriptorCount = 1,
+                             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                             .pImageInfo = &images[i]};
+            }
+            context.device().updateDescriptorSets(writes, nullptr);
+            const vk::DescriptorSet handle = *set;
+            materialSets.emplace(std::move(key), std::move(set));
+            return handle;
+        } catch (const vk::OutOfPoolMemoryError&) {
+            log::error("Renderer: material descriptor pool exhausted; using fallback material");
+            return materialSet(Material{});
+        }
+    }
+
     void createDepthImages(vk::Extent2D extent) {
         for (auto& frame : frames) {
             frame.depthView = nullptr;
@@ -575,6 +872,9 @@ struct Renderer::Impl {
         stats.activeLights = static_cast<std::uint32_t>(
             std::min(data.lights.size(), FrameData::kMaxLights));
         stats.loadedMeshes = meshCache.size();
+        stats.loadedTextures = textureCache.size();
+        stats.textureBytes = 0;
+        for (const auto& [id, texture] : textureCache) stats.textureBytes += texture.bytes;
         stats.viewportWidth = swapchain->extent().width;
         stats.viewportHeight = swapchain->extent().height;
 
@@ -597,7 +897,7 @@ struct Renderer::Impl {
                 continue;
             }
             const float distance = glm::length(center - data.cameraPosition);
-            (item.material.albedo.a < 0.999f ? transparent : opaque).push_back({&item, distance});
+            (item.material.isTransparent() ? transparent : opaque).push_back({&item, distance});
         }
         // Transparent objects must draw back-to-front to blend correctly.
         std::ranges::sort(transparent, [](const Queued& a, const Queued& b) {
@@ -610,16 +910,21 @@ struct Renderer::Impl {
             const vk::raii::Pipeline& pipeline =
                 lines ? linePipeline
                 : data.wireframe && *wireframePipeline ? wireframePipeline
-                : item.material.albedo.a < 0.999f ? transparentPipeline
+                : item.material.isTransparent() ? transparentPipeline
                                                   : opaquePipeline;
             commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+            commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 1,
+                                        materialSet(item.material), nullptr);
             const PushConstants push{.model = item.model,
                                      .albedo = item.material.albedo,
                                      .emissive = {item.material.emissive,
                                                   item.material.emissiveIntensity},
                                      .params = {item.material.roughness, item.material.metallic,
                                                 item.material.unlit ? 1.0f : 0.0f,
-                                                item.selected ? 1.0f : 0.0f}};
+                                                item.selected ? 1.0f : 0.0f},
+                                     .uvParams = {item.material.uvScale.x, item.material.uvScale.y,
+                                                  item.material.normalScale,
+                                                  item.material.aoStrength}};
             commands.pushConstants<PushConstants>(
                 *pipelineLayout,
                 vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, push);
@@ -688,9 +993,12 @@ struct Renderer::Impl {
             return;
         }
 
-        // Upload new meshes before recording; uploads submit their own work.
-        for (const DrawItem& item : data.items)
+        // Upload new meshes/textures before recording; uploads submit their
+        // own work and must never happen mid-recording.
+        for (const DrawItem& item : data.items) {
             if (item.mesh && !item.mesh->vertices.empty()) (void)gpuMesh(item.mesh);
+            (void)materialSet(item.material);
+        }
 
         // Reset only once we know work will be submitted, or the next wait deadlocks.
         device.resetFences(*frame.finished);
@@ -764,7 +1072,10 @@ struct Renderer::Impl {
     VulkanContext context;
     vk::Format depthFormat = vk::Format::eD32Sfloat;
     vk::raii::DescriptorSetLayout descriptorLayout{nullptr};
+    vk::raii::DescriptorSetLayout materialLayout{nullptr};
     vk::raii::DescriptorPool descriptorPool{nullptr};
+    vk::raii::DescriptorPool materialPool{nullptr};
+    vk::raii::Sampler sampler{nullptr};
     vk::raii::PipelineLayout pipelineLayout{nullptr};
     std::array<Frame, kFramesInFlight> frames;
     std::unique_ptr<Swapchain> swapchain;
@@ -774,6 +1085,12 @@ struct Renderer::Impl {
     vk::raii::Pipeline wireframePipeline{nullptr};
     vk::raii::Pipeline linePipeline{nullptr};
     std::unordered_map<std::uint64_t, GpuMesh> meshCache;
+    std::unordered_map<std::uint64_t, GpuTexture> textureCache;
+    std::unordered_map<std::string, vk::raii::DescriptorSet> materialSets;
+    TexturePtr fallbackWhite;
+    TexturePtr fallbackWhiteLinear;
+    TexturePtr fallbackNormal;
+    TexturePtr fallbackBlack;
     Extent swapchainWindowSize;
     std::size_t frameIndex = 0;
     bool outOfDate = false;

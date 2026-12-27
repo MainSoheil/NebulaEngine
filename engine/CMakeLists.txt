@@ -10,6 +10,7 @@ add_library(nebula_engine STATIC
     src/platform/sdl/Window.cpp
     src/renderer/Frustum.cpp
     src/renderer/Mesh.cpp
+    src/renderer/Texture.cpp
     src/renderer/vulkan/Renderer.cpp
     src/renderer/vulkan/Swapchain.cpp
     src/renderer/vulkan/VulkanContext.cpp
@@ -23,7 +24,7 @@ add_library(nebula::engine ALIAS nebula_engine)
 
 target_include_directories(nebula_engine
     PUBLIC include
-    PRIVATE src "${NEBULA_SHADER_DIR}"
+    PRIVATE src "${NEBULA_SHADER_DIR}" "${CMAKE_SOURCE_DIR}/third_party/stb"
 )
 
 # PRIVATE: code that uses the engine cannot include SDL or Vulkan headers by accident.

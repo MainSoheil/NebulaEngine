@@ -25,6 +25,7 @@ layout(push_constant) uniform Push {
     vec4 albedo;
     vec4 emissive; // rgb = colour, w = intensity
     vec4 params;   // x = roughness, y = metallic, z = unlit, w = selected
+    vec4 uvParams; // xy = uv scale, z = normal scale, w = AO strength
 } push;
 
 layout(location = 0) out vec3 outWorldPosition;

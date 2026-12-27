@@ -3,6 +3,7 @@
 #include "nebula/core/Log.hpp"
 #include "nebula/editor/Editor.hpp"
 #include "nebula/renderer/Frustum.hpp"
+#include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
 
@@ -252,6 +253,112 @@ void serializationRoundTrip() {
     CHECK(threw);
 }
 
+
+void textureBasics() {
+    const TexturePtr checker = makeCheckerTexture("Checker", 64, 4, {1.0f, 0.0f, 0.0f, 1.0f},
+                                                  {0.0f, 0.0f, 1.0f, 1.0f},
+                                                  TextureColorSpace::Srgb);
+    CHECK(checker->valid());
+    CHECK(checker->width == 64 && checker->height == 64);
+    CHECK(checker->pixels.size() == 64u * 64u * 4u);
+    CHECK(checker->pixels[0] == 255 && checker->pixels[2] == 0); // red cell
+    const std::size_t blueCell = (0 * 64 + 16) * 4;
+    CHECK(checker->pixels[blueCell + 2] == 255); // blue cell
+
+    const TexturePtr noise =
+        makeNoiseTexture("Noise", 64, 42, 0.2f, 0.8f, TextureColorSpace::Linear);
+    CHECK(noise->valid());
+    bool varied = false;
+    for (std::size_t i = 4; i < noise->pixels.size(); i += 4)
+        if (noise->pixels[i] != noise->pixels[0]) varied = true;
+    CHECK(varied);
+    // Deterministic: same seed, same pixels.
+    const TexturePtr noiseAgain =
+        makeNoiseTexture("Noise2", 64, 42, 0.2f, 0.8f, TextureColorSpace::Linear);
+    CHECK(noise->pixels == noiseAgain->pixels);
+
+    const TexturePtr normal = makeBumpNormalTexture("Bumps", 64, 4.0f, 1.0f);
+    CHECK(normal->colorSpace == TextureColorSpace::Linear);
+    // Encoded normals are unit vectors: decode a few and check length.
+    for (std::size_t i = 0; i + 2 < normal->pixels.size(); i += 4 * 97) {
+        const glm::vec3 n{normal->pixels[i] / 255.0f * 2.0f - 1.0f,
+                          normal->pixels[i + 1] / 255.0f * 2.0f - 1.0f,
+                          normal->pixels[i + 2] / 255.0f * 2.0f - 1.0f};
+        CHECK(near(glm::length(n), 1.0f, 0.02f));
+        CHECK(n.z > 0.0f);
+    }
+
+    // Descriptor round-trip: source rebuilds an identical texture.
+    const TexturePtr rebuilt = resolveTextureSource(checker->source, TextureColorSpace::Srgb);
+    CHECK(rebuilt->pixels == checker->pixels);
+    CHECK(rebuilt->id() != checker->id());
+
+    // Clone: fresh id, independent pixels.
+    TexturePtr cloned = checker->clone();
+    CHECK(cloned->id() != checker->id());
+    cloned->pixels[0] = 0;
+    CHECK(checker->pixels[0] == 255);
+
+    // Invalid data is rejected loudly.
+    TextureData broken{"Broken"};
+    broken.width = 4;
+    broken.height = 4;
+    broken.pixels.assign(10, 0);
+    bool threw = false;
+    try {
+        broken.validate();
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Missing file throws with a reason instead of returning garbage.
+    threw = false;
+    try {
+        (void)loadTexture("definitely-not-a-real-file.png", TextureColorSpace::Srgb);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+void materialTextureSerialization() {
+    Scene scene;
+    Entity& cube = scene.createPrimitive("Cube", {0.0f, 0.5f, 0.0f});
+    cube.material.baseColorMap = makeCheckerTexture(
+        "Albedo", 32, 2, {1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f},
+        TextureColorSpace::Srgb);
+    cube.material.normalMap = makeBumpNormalTexture("Normal", 32, 2.0f, 0.5f);
+    cube.material.roughnessMap =
+        makeNoiseTexture("Rough", 32, 3, 0.1f, 0.9f, TextureColorSpace::Linear);
+    cube.material.uvScale = {2.0f, 3.0f};
+    cube.material.normalScale = 0.5f;
+    cube.material.aoStrength = 0.25f;
+
+    const Scene loaded = deserializeScene(serializeScene(scene));
+    const Entity* loadedCube = nullptr;
+    for (const Entity& entity : loaded.entities())
+        if (entity.name == "Cube") loadedCube = &entity;
+    CHECK(loadedCube != nullptr);
+    if (loadedCube) {
+        const Material& m = loadedCube->material;
+        CHECK(m.baseColorMap && m.baseColorMap->colorSpace == TextureColorSpace::Srgb);
+        CHECK(m.normalMap && m.normalMap->colorSpace == TextureColorSpace::Linear);
+        CHECK(m.roughnessMap && m.roughnessMap->colorSpace == TextureColorSpace::Linear);
+        CHECK(m.baseColorMap && m.baseColorMap->pixels == cube.material.baseColorMap->pixels);
+        CHECK(near(m.uvScale.x, 2.0f, 1e-3f) && near(m.uvScale.y, 3.0f, 1e-3f));
+        CHECK(near(m.normalScale, 0.5f, 1e-3f));
+        CHECK(near(m.aoStrength, 0.25f, 1e-3f));
+        CHECK(m.hasAnyMap());
+    }
+
+    // A missing texture file warns and keeps the scene (fallback material).
+    const Scene missing = deserializeScene(
+        "nebula-scene 1\nentity \"Cube\" mesh Cube baseColorMap \"no-such-texture.png\"\n");
+    CHECK(missing.size() == 1);
+    CHECK(missing.entities().front().material.baseColorMap == nullptr);
+}
+
 void logHistory() {
     log::clearHistory();
     log::info("hello {}", 42);
@@ -275,6 +382,8 @@ int main() {
     editorOperations();
     editPlayIsolation();
     serializationRoundTrip();
+    textureBasics();
+    materialTextureSerialization();
     logHistory();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;

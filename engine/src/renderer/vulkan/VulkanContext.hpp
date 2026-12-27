@@ -21,6 +21,8 @@ public:
     [[nodiscard]] const vk::raii::Queue& queue() const { return queue_; }
     [[nodiscard]] std::uint32_t queueFamily() const { return queueFamily_; }
     [[nodiscard]] bool fillModeNonSolid() const { return fillModeNonSolid_; }
+    // 0 when the GPU lacks sampler anisotropy; renderer clamps its request.
+    [[nodiscard]] float maxAnisotropy() const { return maxAnisotropy_; }
     [[nodiscard]] const vk::raii::SurfaceKHR& surface() const { return surface_; }
 
 private:
@@ -38,6 +40,7 @@ private:
     vk::raii::Queue queue_{nullptr};
     std::uint32_t queueFamily_ = 0;
     bool fillModeNonSolid_ = false;
+    float maxAnisotropy_ = 0.0f;
 };
 
 } // namespace nebula

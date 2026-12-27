@@ -161,6 +161,13 @@ Scene Scene::clone() const {
     copy.fogDensity = fogDensity;
     copy.nextId_ = nextId_;
     std::unordered_map<std::uint64_t, MeshPtr> clonedMeshes;
+    std::unordered_map<std::uint64_t, TexturePtr> clonedTextures;
+    const auto cloneTexture = [&clonedTextures](TexturePtr& slot) {
+        if (!slot) return;
+        const auto [it, inserted] = clonedTextures.try_emplace(slot->id());
+        if (inserted) it->second = slot->clone();
+        slot = it->second;
+    };
     for (const Entity& entity : entities_) {
         Entity duplicate = entity;
         if (entity.mesh) {
@@ -168,6 +175,12 @@ Scene Scene::clone() const {
             if (inserted) it->second = entity.mesh->clone();
             duplicate.mesh = it->second;
         }
+        cloneTexture(duplicate.material.baseColorMap);
+        cloneTexture(duplicate.material.normalMap);
+        cloneTexture(duplicate.material.roughnessMap);
+        cloneTexture(duplicate.material.metallicMap);
+        cloneTexture(duplicate.material.aoMap);
+        cloneTexture(duplicate.material.emissiveMap);
         copy.entities_.push_back(std::move(duplicate));
     }
     return copy;

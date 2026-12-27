@@ -6,6 +6,7 @@
 #include "nebula/core/Experiment.hpp"
 #include "nebula/core/Log.hpp"
 #include "nebula/editor/Editor.hpp"
+#include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
 
@@ -32,21 +33,50 @@ Scene makeDemoScene() {
     Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
     ground.name = "Ground";
     ground.transform.scale = {90.0f, 1.0f, 90.0f};
-    ground.material.albedo = {0.10f, 0.11f, 0.14f, 1.0f};
+    ground.material.albedo = {0.55f, 0.58f, 0.65f, 1.0f};
     ground.material.roughness = 0.95f;
+    // M3 demo: procedural maps (no binary assets in the repo). The ground
+    // tiles a checker + noise roughness + bump normals; uvScale repeats it.
+    ground.material.baseColorMap = makeCheckerTexture(
+        "Ground Checker", 256, 2, {0.16f, 0.17f, 0.21f, 1.0f}, {0.23f, 0.25f, 0.30f, 1.0f},
+        TextureColorSpace::Srgb);
+    ground.material.roughnessMap =
+        makeNoiseTexture("Ground Roughness", 256, 7, 0.55f, 1.0f, TextureColorSpace::Linear);
+    ground.material.normalMap = makeBumpNormalTexture("Ground Bumps", 256, 8.0f, 0.6f);
+    ground.material.uvScale = {45.0f, 45.0f};
+    ground.material.normalScale = 0.7f;
 
     Entity& grid = scene.createPrimitive("Grid", {0.0f, 0.01f, 0.0f});
     grid.material.unlit = true;
     grid.editorOnly = true;
 
     Entity& cube = scene.createPrimitive("Cube", {-2.4f, 0.5f, 0.0f});
-    cube.material.albedo = {0.75f, 0.25f, 0.18f, 1.0f};
-    cube.material.roughness = 0.45f;
+    cube.name = "Textured Cube";
+    cube.material.albedo = {1.0f, 1.0f, 1.0f, 1.0f};
+    cube.material.roughness = 0.9f;
+    cube.material.baseColorMap = makeCheckerTexture(
+        "Cube Checker", 256, 4, {0.85f, 0.30f, 0.20f, 1.0f}, {0.95f, 0.85f, 0.70f, 1.0f},
+        TextureColorSpace::Srgb);
+    cube.material.normalMap = makeBumpNormalTexture("Cube Bumps", 256, 4.0f, 1.2f);
+    cube.material.roughnessMap =
+        makeCheckerTexture("Cube Roughness", 256, 4, {0.25f, 0.25f, 0.25f, 1.0f},
+                           {0.95f, 0.95f, 0.95f, 1.0f}, TextureColorSpace::Linear);
+    cube.material.aoMap =
+        makeRadialTexture("Cube AO", 256, {1.0f, 1.0f, 1.0f, 1.0f}, {0.35f, 0.35f, 0.35f, 1.0f},
+                          TextureColorSpace::Linear);
 
     Entity& sphere = scene.createPrimitive("Sphere", {-0.8f, 0.5f, 0.0f});
+    sphere.name = "Metal Sphere";
     sphere.material.albedo = {0.85f, 0.87f, 0.90f, 1.0f};
     sphere.material.metallic = 1.0f;
-    sphere.material.roughness = 0.18f;
+    sphere.material.roughness = 0.55f;
+    // Noise maps break up the perfect mirror: roughness and metallic vary
+    // across the surface like brushed, tarnished metal.
+    sphere.material.roughnessMap =
+        makeNoiseTexture("Sphere Roughness", 256, 42, 0.08f, 0.65f, TextureColorSpace::Linear);
+    sphere.material.metallicMap =
+        makeNoiseTexture("Sphere Metallic", 256, 99, 0.55f, 1.0f, TextureColorSpace::Linear);
+    sphere.material.uvScale = {3.0f, 2.0f};
 
     Entity& cylinder = scene.createPrimitive("Cylinder", {0.8f, 0.5f, 0.0f});
     cylinder.material.albedo = {0.16f, 0.45f, 0.75f, 1.0f};
@@ -65,7 +95,10 @@ Scene makeDemoScene() {
     glow.transform.scale = {0.7f, 0.7f, 0.7f};
     glow.material.albedo = {0.05f, 0.05f, 0.05f, 1.0f};
     glow.material.emissive = {1.0f, 0.45f, 0.10f};
-    glow.material.emissiveIntensity = 2.0f;
+    glow.material.emissiveIntensity = 2.5f;
+    glow.material.emissiveMap = makeRadialTexture(
+        "Glow Core", 256, {1.0f, 0.9f, 0.6f, 1.0f}, {0.05f, 0.01f, 0.0f, 1.0f},
+        TextureColorSpace::Srgb);
 
     // Parent-child demo: the small sphere orbits because its parent rotates.
     Entity& pivot = scene.create("Orbit Pivot");
@@ -166,9 +199,10 @@ public:
             log::info("Scene hierarchy:");
             for (const std::string& line : editor.hierarchyLines()) log::info("  {}", line);
             const RenderStats stats = app ? app->renderStats() : RenderStats{};
-            log::info("Stats: {} draws, {} triangles, {} culled, {} lights, {} GPU meshes",
+            log::info("Stats: {} draws, {} triangles, {} culled, {} lights, {} GPU meshes, "
+                      "{} GPU textures ({} KiB)",
                       stats.drawCalls, stats.triangles, stats.culledItems, stats.activeLights,
-                      stats.loadedMeshes);
+                      stats.loadedMeshes, stats.loadedTextures, stats.textureBytes / 1024);
         }
 
         // --- selection and gizmos ----------------------------------------

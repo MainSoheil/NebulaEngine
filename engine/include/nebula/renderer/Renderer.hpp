@@ -32,6 +32,8 @@ struct RenderStats {
     std::uint32_t culledItems = 0;   // skipped by frustum culling
     std::uint32_t activeLights = 0;
     std::size_t loadedMeshes = 0;    // GPU mesh cache size
+    std::size_t loadedTextures = 0;  // GPU texture cache size (incl. fallbacks)
+    std::size_t textureBytes = 0;    // approximate GPU texture memory (with mips)
     std::uint32_t viewportWidth = 0;
     std::uint32_t viewportHeight = 0;
 };

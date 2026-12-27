@@ -1,6 +1,7 @@
 #include "nebula/scene/SceneSerializer.hpp"
 
 #include "nebula/core/Log.hpp"
+#include "nebula/renderer/Texture.hpp"
 
 #include <format>
 #include <fstream>
@@ -130,6 +131,29 @@ std::string serializeScene(const Scene& scene) {
                            m.albedo.r, m.albedo.g, m.albedo.b, m.albedo.a, m.roughness, m.metallic,
                            m.emissive.r, m.emissive.g, m.emissive.b, m.emissiveIntensity);
         if (m.unlit) out << " unlit 1";
+        // Texture maps serialize by source (file path or procedural:
+        // descriptor). Hand-built textures without a source cannot be
+        // represented and are reported, not silently dropped.
+        const auto writeMap = [&out](const char* key, const TexturePtr& map) {
+            if (!map) return;
+            if (map->source.empty()) {
+                log::warn("serializeScene: texture '{}' has no source; {} not saved",
+                          map->name, key);
+                return;
+            }
+            out << ' ' << key << ' ' << quoted(map->source);
+        };
+        writeMap("baseColorMap", m.baseColorMap);
+        writeMap("normalMap", m.normalMap);
+        writeMap("roughnessMap", m.roughnessMap);
+        writeMap("metallicMap", m.metallicMap);
+        writeMap("aoMap", m.aoMap);
+        writeMap("emissiveMap", m.emissiveMap);
+        if (m.baseColorAlpha) out << " baseColorAlpha 1";
+        if (m.uvScale != glm::vec2{1.0f, 1.0f})
+            out << std::format(" uvScale {:.4g} {:.4g}", m.uvScale.x, m.uvScale.y);
+        if (m.normalScale != 1.0f) out << std::format(" normalScale {:.4g}", m.normalScale);
+        if (m.aoStrength != 1.0f) out << std::format(" aoStrength {:.4g}", m.aoStrength);
         if (!entity.visible) out << " visible 0";
         if (entity.editorOnly) out << " editorOnly 1";
         if (entity.light) {
@@ -217,7 +241,39 @@ Scene deserializeScene(const std::string& text) {
                 else if (key == "emissive") {
                     entity.material.emissive = reader.vec3();
                     entity.material.emissiveIntensity = reader.number();
-                } else if (key == "unlit") entity.material.unlit = reader.number() != 0.0f;
+                } else if (key == "baseColorMap" || key == "normalMap" ||
+                           key == "roughnessMap" || key == "metallicMap" || key == "aoMap" ||
+                           key == "emissiveMap") {
+                    const std::string source = reader.next();
+                    // Colour maps are sRGB; data maps are linear. Decided
+                    // here, once, by map role -- never by file type.
+                    const bool colourMap = key == "baseColorMap" || key == "emissiveMap";
+                    try {
+                        TexturePtr map = resolveTextureSource(
+                            source, colourMap ? TextureColorSpace::Srgb
+                                              : TextureColorSpace::Linear);
+                        if (key == "baseColorMap") entity.material.baseColorMap = map;
+                        else if (key == "normalMap") entity.material.normalMap = map;
+                        else if (key == "roughnessMap") entity.material.roughnessMap = map;
+                        else if (key == "metallicMap") entity.material.metallicMap = map;
+                        else if (key == "aoMap") entity.material.aoMap = map;
+                        else entity.material.emissiveMap = map;
+                    } catch (const std::exception& e) {
+                        // A missing texture must not lose the whole scene:
+                        // warn and keep the scalar material (fallback maps).
+                        log::warn("scene line {}: {} '{}' not loaded: {}", lineNumber, key,
+                                  source, e.what());
+                    }
+                } else if (key == "baseColorAlpha")
+                    entity.material.baseColorAlpha = reader.number() != 0.0f;
+                else if (key == "uvScale") {
+                    entity.material.uvScale.x = reader.number();
+                    entity.material.uvScale.y = reader.number();
+                } else if (key == "normalScale")
+                    entity.material.normalScale = reader.number();
+                else if (key == "aoStrength")
+                    entity.material.aoStrength = reader.number();
+                else if (key == "unlit") entity.material.unlit = reader.number() != 0.0f;
                 else if (key == "visible") entity.visible = reader.number() != 0.0f;
                 else if (key == "editorOnly") entity.editorOnly = reader.number() != 0.0f;
                 else if (key == "light") {

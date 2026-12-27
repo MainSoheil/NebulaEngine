@@ -208,8 +208,12 @@ void VulkanContext::createDevice() {
     // Wireframe polygon mode is optional hardware support: query, then enable
     // only if present. The renderer falls back gracefully without it.
     fillModeNonSolid_ = physicalDevice_.getFeatures().fillModeNonSolid == vk::True;
-    const vk::PhysicalDeviceFeatures features{.fillModeNonSolid =
-                                                  fillModeNonSolid_ ? vk::True : vk::False};
+    const bool anisotropy = physicalDevice_.getFeatures().samplerAnisotropy == vk::True;
+    maxAnisotropy_ = anisotropy ? physicalDevice_.getProperties().limits.maxSamplerAnisotropy
+                                : 0.0f;
+    vk::PhysicalDeviceFeatures features{};
+    features.samplerAnisotropy = anisotropy ? vk::True : vk::False;
+    features.fillModeNonSolid = fillModeNonSolid_ ? vk::True : vk::False;
     const std::array extensions{vk::KHRSwapchainExtensionName};
 
     device_ = vk::raii::Device(

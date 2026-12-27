@@ -24,7 +24,19 @@ layout(push_constant) uniform Push {
     vec4 albedo;
     vec4 emissive;
     vec4 params; // x = roughness, y = metallic, z = unlit, w = selected
+    vec4 uvParams; // xy = uv scale, z = normal scale, w = AO strength
 } push;
+
+// Material maps (set 1). The renderer always binds all six; unassigned maps
+// are neutral fallbacks (white / flat normal / black), so no branching here.
+// Base colour and emissive are sRGB images: the GPU decodes them to linear
+// while sampling. The data maps are linear images, sampled as stored.
+layout(set = 1, binding = 0) uniform sampler2D baseColorMap;
+layout(set = 1, binding = 1) uniform sampler2D normalMap;
+layout(set = 1, binding = 2) uniform sampler2D roughnessMap;
+layout(set = 1, binding = 3) uniform sampler2D metallicMap;
+layout(set = 1, binding = 4) uniform sampler2D aoMap;
+layout(set = 1, binding = 5) uniform sampler2D emissiveMap;
 
 layout(location = 0) out vec4 outColor;
 
@@ -52,20 +64,43 @@ vec3 fresnelSchlick(float cosTheta, vec3 f0) {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+// Tangent frame from screen-space derivatives (the "cotangent frame"
+// method): no per-vertex tangents needed, works on any mesh with UVs.
+// Nebula UVs have v=1 at the top and normal maps are +Y-up, which is what
+// the sign conventions below assume.
+mat3 tangentFrame(vec3 normal, vec3 position, vec2 uv) {
+    vec3 dpdx = dFdx(position);
+    vec3 dpdy = dFdy(position);
+    vec2 duvdx = dFdx(uv);
+    vec2 duvdy = dFdy(uv);
+    vec3 dpdyPerp = cross(normal, dpdy);
+    vec3 dpdxPerp = cross(dpdx, normal);
+    vec3 tangent = dpdyPerp * duvdx.x + dpdxPerp * duvdy.x;
+    vec3 bitangent = dpdyPerp * duvdx.y + dpdxPerp * duvdy.y;
+    float invMax = inversesqrt(max(dot(tangent, tangent), dot(bitangent, bitangent)));
+    return mat3(tangent * invMax, bitangent * invMax, normal);
+}
+
 void main() {
-    vec4 base = push.albedo * inColor;
+    vec2 uv = inUv * push.uvParams.xy;
+    vec4 base = push.albedo * inColor * texture(baseColorMap, uv);
+    vec3 emissive = push.emissive.rgb * push.emissive.w * texture(emissiveMap, uv).rgb;
     if (push.params.z > 0.5) { // unlit: editor helpers, debug drawing
-        outColor = vec4(base.rgb + push.emissive.rgb * push.emissive.w, base.a);
+        outColor = vec4(base.rgb + emissive, base.a);
         return;
     }
 
-    vec3 n = normalize(inNormal);
+    vec3 geometricNormal = normalize(inNormal);
+    vec3 tangentNormal = texture(normalMap, uv).xyz * 2.0 - 1.0;
+    tangentNormal.xy *= push.uvParams.z; // normal scale
+    vec3 n = normalize(tangentFrame(geometricNormal, inWorldPosition, uv) * tangentNormal);
     vec3 v = normalize(frame.cameraPosition.xyz - inWorldPosition);
-    float roughness = clamp(push.params.x, 0.04, 1.0);
-    float metallic = clamp(push.params.y, 0.0, 1.0);
+    float roughness = clamp(push.params.x * texture(roughnessMap, uv).r, 0.04, 1.0);
+    float metallic = clamp(push.params.y * texture(metallicMap, uv).r, 0.0, 1.0);
+    float ao = mix(1.0, texture(aoMap, uv).r, push.uvParams.w);
     vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
 
-    vec3 result = frame.ambient.rgb * base.rgb;
+    vec3 result = frame.ambient.rgb * base.rgb * ao;
 
     for (int i = 0; i < frame.lightCount.x; ++i) {
         vec4 positionType = frame.lightData[i * 4 + 0]; // xyz position, w type
@@ -107,7 +142,7 @@ void main() {
         result += (diffuseWeight * base.rgb / PI + specular) * radiance * ndl;
     }
 
-    result += push.emissive.rgb * push.emissive.w;
+    result += emissive;
     if (push.params.w > 0.5) result += vec3(0.08, 0.06, 0.0); // selection tint
 
     // Exponential fog by distance from the camera.
