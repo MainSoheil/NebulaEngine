@@ -20,6 +20,7 @@ public:
     [[nodiscard]] const vk::raii::Device& device() const { return device_; }
     [[nodiscard]] const vk::raii::Queue& queue() const { return queue_; }
     [[nodiscard]] std::uint32_t queueFamily() const { return queueFamily_; }
+    [[nodiscard]] bool fillModeNonSolid() const { return fillModeNonSolid_; }
     [[nodiscard]] const vk::raii::SurfaceKHR& surface() const { return surface_; }
 
 private:
@@ -36,6 +37,7 @@ private:
     vk::raii::Device device_{nullptr};
     vk::raii::Queue queue_{nullptr};
     std::uint32_t queueFamily_ = 0;
+    bool fillModeNonSolid_ = false;
 };
 
 } // namespace nebula

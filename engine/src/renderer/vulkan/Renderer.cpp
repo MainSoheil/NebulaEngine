@@ -1,12 +1,29 @@
 #include "nebula/renderer/Renderer.hpp"
 
+#include "nebula/core/Log.hpp"
 #include "nebula/platform/Window.hpp"
+#include "nebula/renderer/Frustum.hpp"
 #include "renderer/vulkan/Swapchain.hpp"
 #include "renderer/vulkan/VulkanContext.hpp"
 
+// SPIR-V compiled from assets/shaders by CMake and embedded as byte arrays,
+// so the executable never depends on finding shader files at runtime.
+#include "mesh.frag.spv.hpp"
+#include "mesh.vert.spv.hpp"
+
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <optional>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 namespace nebula {
 namespace {
@@ -15,20 +32,74 @@ namespace {
 // More would add input latency.
 constexpr std::size_t kFramesInFlight = 2;
 
-// Resources the CPU must not touch until the GPU has finished that frame.
-struct Frame {
-    vk::raii::CommandPool pool{nullptr};
-    vk::raii::CommandBuffer commands{nullptr};
-    vk::raii::Semaphore imageAvailable{nullptr}; // GPU waits: image ready to draw into
-    vk::raii::Fence finished{nullptr};           // CPU waits: GPU done with this frame
+// Must match the uniform block in mesh.vert / mesh.frag exactly (std140 layout:
+// every member here is 16-byte aligned, so C++ and GLSL agree).
+struct FrameUniform {
+    glm::mat4 view{1.0f};
+    glm::mat4 projection{1.0f};
+    glm::vec4 cameraPosition{0.0f};
+    glm::vec4 ambient{0.0f};
+    glm::vec4 fog{0.0f};
+    glm::ivec4 lightCount{0};
+    std::array<glm::vec4, FrameData::kMaxLights * 4> lightData{};
 };
+static_assert(sizeof(FrameUniform) == 704);
+
+// Must match the push-constant block in the shaders. 112 of the guaranteed
+// 128 bytes.
+struct PushConstants {
+    glm::mat4 model{1.0f};
+    glm::vec4 albedo{1.0f};
+    glm::vec4 emissive{0.0f};
+    glm::vec4 params{0.0f}; // roughness, metallic, unlit, selected
+};
+static_assert(sizeof(PushConstants) == 112);
+
+// A GPU buffer plus the memory backing it. Vulkan separates the two: the
+// buffer describes size/usage, the memory is the actual allocation.
+struct GpuBuffer {
+    vk::raii::Buffer buffer{nullptr};
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::DeviceSize size = 0;
+};
+
+std::uint32_t findMemoryType(const vk::raii::PhysicalDevice& gpu, std::uint32_t typeBits,
+                             vk::MemoryPropertyFlags wanted) {
+    const auto properties = gpu.getMemoryProperties();
+    for (std::uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+        if ((typeBits & (1u << i)) &&
+            (properties.memoryTypes[i].propertyFlags & wanted) == wanted) {
+            return i;
+        }
+    }
+    throw std::runtime_error("No Vulkan memory type satisfies the request");
+}
+
+GpuBuffer createBuffer(const VulkanContext& context, vk::DeviceSize size,
+                       vk::BufferUsageFlags usage, vk::MemoryPropertyFlags memoryFlags) {
+    GpuBuffer result;
+    result.size = size;
+    result.buffer = vk::raii::Buffer(
+        context.device(),
+        vk::BufferCreateInfo{.size = size, .usage = usage, .sharingMode = vk::SharingMode::eExclusive});
+    const auto requirements = result.buffer.getMemoryRequirements();
+    result.memory = vk::raii::DeviceMemory(
+        context.device(),
+        vk::MemoryAllocateInfo{
+            .allocationSize = requirements.size,
+            .memoryTypeIndex = findMemoryType(context.physicalDevice(), requirements.memoryTypeBits,
+                                              memoryFlags)});
+    result.buffer.bindMemory(*result.memory, 0);
+    return result;
+}
 
 // Images have a "layout" (how their memory is arranged). A barrier changes it and
 // orders the work before and after.
 void transition(const vk::raii::CommandBuffer& commands, vk::Image image,
                 vk::ImageLayout from, vk::ImageLayout to,
                 vk::PipelineStageFlags2 srcStage, vk::AccessFlags2 srcAccess,
-                vk::PipelineStageFlags2 dstStage, vk::AccessFlags2 dstAccess) {
+                vk::PipelineStageFlags2 dstStage, vk::AccessFlags2 dstAccess,
+                vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
     const vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = srcStage,
         .srcAccessMask = srcAccess,
@@ -39,11 +110,36 @@ void transition(const vk::raii::CommandBuffer& commands, vk::Image image,
         .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
         .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
         .image = image,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        .subresourceRange = {aspect, 0, 1, 0, 1},
     };
     commands.pipelineBarrier2(
         vk::DependencyInfo{.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
 }
+
+struct GpuMesh {
+    MeshPtr source; // keeps CPU data alive; also detects edits via version
+    std::uint64_t version = 0;
+    GpuBuffer vertices;
+    GpuBuffer indices;
+    std::uint32_t vertexCount = 0;
+    std::uint32_t indexCount = 0;
+};
+
+// Resources the CPU must not touch until the GPU has finished that frame.
+struct Frame {
+    vk::raii::CommandPool pool{nullptr};
+    vk::raii::CommandBuffer commands{nullptr};
+    vk::raii::Semaphore imageAvailable{nullptr}; // GPU waits: image ready to draw into
+    vk::raii::Fence finished{nullptr};           // CPU waits: GPU done with this frame
+    GpuBuffer uniform;
+    void* uniformMapped = nullptr;
+    vk::raii::DescriptorSet descriptors{nullptr};
+    // One depth image per frame slot: two frames in flight must never share
+    // an attachment, or they would overwrite each other's depth.
+    vk::raii::Image depthImage{nullptr};
+    vk::raii::DeviceMemory depthMemory{nullptr};
+    vk::raii::ImageView depthView{nullptr};
+};
 
 } // namespace
 
@@ -52,6 +148,8 @@ struct Renderer::Impl {
         : window(targetWindow),
           vsync(config.vsync),
           context(targetWindow, config.validation, config.validationErrors) {
+        depthFormat = chooseDepthFormat();
+        createDescriptorLayout();
         const auto& device = context.device();
         for (auto& frame : frames) {
             frame.pool = vk::raii::CommandPool(
@@ -68,6 +166,286 @@ struct Renderer::Impl {
             // Starts signalled, or the very first wait would never return.
             frame.finished = vk::raii::Fence(
                 device, vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
+            frame.uniform = createBuffer(context, sizeof(FrameUniform),
+                                         vk::BufferUsageFlagBits::eUniformBuffer,
+                                         vk::MemoryPropertyFlagBits::eHostVisible |
+                                             vk::MemoryPropertyFlagBits::eHostCoherent);
+            frame.uniformMapped = frame.uniform.memory.mapMemory(0, sizeof(FrameUniform));
+            auto sets = vk::raii::DescriptorSets(
+                device, vk::DescriptorSetAllocateInfo{
+                            .descriptorPool = *descriptorPool,
+                            .descriptorSetCount = 1,
+                            .pSetLayouts = &*descriptorLayout});
+            frame.descriptors = std::move(sets.front());
+            const vk::DescriptorBufferInfo bufferInfo{.buffer = *frame.uniform.buffer,
+                                                      .offset = 0,
+                                                      .range = sizeof(FrameUniform)};
+            device.updateDescriptorSets(
+                vk::WriteDescriptorSet{.dstSet = *frame.descriptors,
+                                       .dstBinding = 0,
+                                       .descriptorCount = 1,
+                                       .descriptorType = vk::DescriptorType::eUniformBuffer,
+                                       .pBufferInfo = &bufferInfo},
+                nullptr);
+        }
+        createPipelines(vk::Format::eB8G8R8A8Srgb); // rebuilt if the real format differs
+    }
+
+    vk::Format chooseDepthFormat() const {
+        for (const vk::Format candidate :
+             {vk::Format::eD32Sfloat, vk::Format::eD24UnormS8Uint, vk::Format::eD16Unorm}) {
+            const auto properties = context.physicalDevice().getFormatProperties(candidate);
+            if (properties.optimalTilingFeatures &
+                vk::FormatFeatureFlagBits::eDepthStencilAttachment) {
+                return candidate;
+            }
+        }
+        throw std::runtime_error("GPU supports no depth attachment format");
+    }
+
+    void createDescriptorLayout() {
+        const vk::DescriptorSetLayoutBinding binding{
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eUniformBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+        };
+        descriptorLayout = vk::raii::DescriptorSetLayout(
+            context.device(),
+            vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1, .pBindings = &binding});
+        const vk::DescriptorPoolSize poolSize{.type = vk::DescriptorType::eUniformBuffer,
+                                              .descriptorCount = kFramesInFlight};
+        descriptorPool = vk::raii::DescriptorPool(
+            context.device(),
+            vk::DescriptorPoolCreateInfo{.maxSets = kFramesInFlight,
+                                         .poolSizeCount = 1,
+                                         .pPoolSizes = &poolSize});
+        const vk::PushConstantRange pushRange{
+            .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+            .offset = 0,
+            .size = sizeof(PushConstants)};
+        pipelineLayout = vk::raii::PipelineLayout(
+            context.device(),
+            vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
+                                         .pSetLayouts = &*descriptorLayout,
+                                         .pushConstantRangeCount = 1,
+                                         .pPushConstantRanges = &pushRange});
+    }
+
+    vk::raii::ShaderModule shaderModule(const std::uint32_t* code, std::size_t bytes) const {
+        return vk::raii::ShaderModule(
+            context.device(),
+            vk::ShaderModuleCreateInfo{.codeSize = bytes, .pCode = code});
+    }
+
+    vk::raii::Pipeline makePipeline(vk::Format colorFormat, vk::PrimitiveTopology topology,
+                                            vk::PolygonMode polygonMode, bool blend,
+                                            bool depthWrite, vk::CullModeFlags cull) {
+        const auto vertexModule = shaderModule(kMeshVertSpv, sizeof(kMeshVertSpv));
+        const auto fragmentModule = shaderModule(kMeshFragSpv, sizeof(kMeshFragSpv));
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
+                                              .module = *vertexModule,
+                                              .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                              .module = *fragmentModule,
+                                              .pName = "main"}};
+        const vk::VertexInputBindingDescription binding{
+            .binding = 0, .stride = sizeof(Vertex), .inputRate = vk::VertexInputRate::eVertex};
+        const std::array attributes{
+            vk::VertexInputAttributeDescription{.location = 0,
+                                                .binding = 0,
+                                                .format = vk::Format::eR32G32B32Sfloat,
+                                                .offset = offsetof(Vertex, position)},
+            vk::VertexInputAttributeDescription{.location = 1,
+                                                .binding = 0,
+                                                .format = vk::Format::eR32G32B32Sfloat,
+                                                .offset = offsetof(Vertex, normal)},
+            vk::VertexInputAttributeDescription{.location = 2,
+                                                .binding = 0,
+                                                .format = vk::Format::eR32G32B32A32Sfloat,
+                                                .offset = offsetof(Vertex, color)},
+            vk::VertexInputAttributeDescription{.location = 3,
+                                                .binding = 0,
+                                                .format = vk::Format::eR32G32Sfloat,
+                                                .offset = offsetof(Vertex, uv)}};
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{
+            .vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &binding,
+            .vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size()),
+            .pVertexAttributeDescriptions = attributes.data()};
+        const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = topology};
+        const vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1,
+                                                                .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo rasterizer{
+            .polygonMode = polygonMode,
+            .cullMode = cull,
+            // The negative viewport height flips Y once (see record()); with
+            // that flip, counter-clockwise winding is the front face.
+            .frontFace = vk::FrontFace::eCounterClockwise,
+            .lineWidth = 1.0f};
+        const vk::PipelineMultisampleStateCreateInfo multisample{};
+        const vk::PipelineDepthStencilStateCreateInfo depth{
+            .depthTestEnable = vk::True,
+            .depthWriteEnable = depthWrite ? vk::True : vk::False,
+            .depthCompareOp = vk::CompareOp::eLess};
+        const vk::PipelineColorBlendAttachmentState blendAttachment{
+            .blendEnable = blend ? vk::True : vk::False,
+            .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
+            .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+        const vk::PipelineColorBlendStateCreateInfo blending{
+            .attachmentCount = 1, .pAttachments = &blendAttachment};
+        const std::array dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<std::uint32_t>(dynamicStates.size()),
+            .pDynamicStates = dynamicStates.data()};
+        // Dynamic rendering: formats are stated here instead of in a render pass.
+        const vk::PipelineRenderingCreateInfo rendering{.colorAttachmentCount = 1,
+                                                        .pColorAttachmentFormats = &colorFormat,
+                                                        .depthAttachmentFormat = depthFormat};
+        return vk::raii::Pipeline(
+            context.device(), nullptr,
+            vk::GraphicsPipelineCreateInfo{
+                .pNext = &rendering,
+                .stageCount = static_cast<std::uint32_t>(stages.size()),
+                .pStages = stages.data(),
+                .pVertexInputState = &vertexInput,
+                .pInputAssemblyState = &assembly,
+                .pViewportState = &viewportState,
+                .pRasterizationState = &rasterizer,
+                .pMultisampleState = &multisample,
+                .pDepthStencilState = &depth,
+                .pColorBlendState = &blending,
+                .pDynamicState = &dynamic,
+                .layout = *pipelineLayout});
+    }
+
+    void createPipelines(vk::Format colorFormat) {
+        pipelineFormat = colorFormat;
+        opaquePipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eTriangleList,
+                                      vk::PolygonMode::eFill, false, true,
+                                      vk::CullModeFlagBits::eBack);
+        transparentPipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eTriangleList,
+                                           vk::PolygonMode::eFill, true, false,
+                                           vk::CullModeFlagBits::eNone);
+        if (context.fillModeNonSolid()) {
+            wireframePipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eTriangleList,
+                                             vk::PolygonMode::eLine, false, true,
+                                             vk::CullModeFlagBits::eNone);
+        } else {
+            log::warn("GPU does not support wireframe polygon mode; wireframe view disabled");
+            wireframePipeline = nullptr;
+        }
+        linePipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eLineList,
+                                    vk::PolygonMode::eFill, true, false,
+                                    vk::CullModeFlagBits::eNone);
+    }
+
+    // Run a one-off command buffer to completion. Only for uploads and setup,
+    // never in the per-frame path.
+    void runOnce(const std::function<void(const vk::raii::CommandBuffer&)>& record) {
+        const auto& device = context.device();
+        vk::raii::CommandPool pool(
+            device, vk::CommandPoolCreateInfo{.flags = vk::CommandPoolCreateFlagBits::eTransient,
+                                              .queueFamilyIndex = context.queueFamily()});
+        auto buffers = vk::raii::CommandBuffers(
+            device, vk::CommandBufferAllocateInfo{.commandPool = *pool,
+                                                  .level = vk::CommandBufferLevel::ePrimary,
+                                                  .commandBufferCount = 1});
+        vk::raii::CommandBuffer& commands = buffers.front();
+        commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        record(commands);
+        commands.end();
+        vk::raii::Fence fence(device, vk::FenceCreateInfo{});
+        context.queue().submit(
+            vk::SubmitInfo{.commandBufferCount = 1, .pCommandBuffers = &*commands}, *fence);
+        if (device.waitForFences(*fence, vk::True, std::numeric_limits<std::uint64_t>::max()) !=
+            vk::Result::eSuccess) {
+            throw std::runtime_error("Waiting for a one-off GPU command failed");
+        }
+    }
+
+    GpuBuffer upload(const void* data, vk::DeviceSize bytes, vk::BufferUsageFlags usage) {
+        // Stage through host-visible memory into fast device-local memory.
+        GpuBuffer staging = createBuffer(context, bytes, vk::BufferUsageFlagBits::eTransferSrc,
+                                         vk::MemoryPropertyFlagBits::eHostVisible |
+                                             vk::MemoryPropertyFlagBits::eHostCoherent);
+        void* mapped = staging.memory.mapMemory(0, bytes);
+        std::memcpy(mapped, data, static_cast<std::size_t>(bytes));
+        staging.memory.unmapMemory();
+        GpuBuffer result = createBuffer(context, bytes, usage | vk::BufferUsageFlagBits::eTransferDst,
+                                        vk::MemoryPropertyFlagBits::eDeviceLocal);
+        runOnce([&](const vk::raii::CommandBuffer& commands) {
+            commands.copyBuffer(*staging.buffer, *result.buffer,
+                                vk::BufferCopy{.size = bytes});
+        });
+        return result;
+    }
+
+    const GpuMesh& gpuMesh(const MeshPtr& mesh) {
+        const auto it = meshCache.find(mesh->id());
+        if (it != meshCache.end() && it->second.version == mesh->version()) return it->second;
+        if (it != meshCache.end()) {
+            // Replacing buffers the previous frame may still be reading.
+            context.device().waitIdle();
+            meshCache.erase(it);
+        }
+        GpuMesh gpu;
+        gpu.source = mesh;
+        gpu.version = mesh->version();
+        gpu.vertexCount = static_cast<std::uint32_t>(mesh->vertices.size());
+        gpu.indexCount = static_cast<std::uint32_t>(mesh->indices.size());
+        gpu.vertices = upload(mesh->vertices.data(), mesh->vertices.size() * sizeof(Vertex),
+                              vk::BufferUsageFlagBits::eVertexBuffer);
+        if (!mesh->indices.empty()) {
+            gpu.indices = upload(mesh->indices.data(),
+                                 mesh->indices.size() * sizeof(std::uint32_t),
+                                 vk::BufferUsageFlagBits::eIndexBuffer);
+        }
+        log::debug("Renderer: uploaded mesh '{}' ({} vertices, {} indices)", mesh->name,
+                   gpu.vertexCount, gpu.indexCount);
+        return meshCache.emplace(mesh->id(), std::move(gpu)).first->second;
+    }
+
+    void createDepthImages(vk::Extent2D extent) {
+        for (auto& frame : frames) {
+            frame.depthView = nullptr;
+            frame.depthImage = nullptr;
+            frame.depthMemory = nullptr;
+            if (extent.width == 0 || extent.height == 0) continue;
+            frame.depthImage = vk::raii::Image(
+                context.device(),
+                vk::ImageCreateInfo{.imageType = vk::ImageType::e2D,
+                                    .format = depthFormat,
+                                    .extent = {extent.width, extent.height, 1},
+                                    .mipLevels = 1,
+                                    .arrayLayers = 1,
+                                    .samples = vk::SampleCountFlagBits::e1,
+                                    .tiling = vk::ImageTiling::eOptimal,
+                                    .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment,
+                                    .sharingMode = vk::SharingMode::eExclusive});
+            const auto requirements = frame.depthImage.getMemoryRequirements();
+            frame.depthMemory = vk::raii::DeviceMemory(
+                context.device(),
+                vk::MemoryAllocateInfo{
+                    .allocationSize = requirements.size,
+                    .memoryTypeIndex = findMemoryType(context.physicalDevice(),
+                                                      requirements.memoryTypeBits,
+                                                      vk::MemoryPropertyFlagBits::eDeviceLocal)});
+            frame.depthImage.bindMemory(*frame.depthMemory, 0);
+            frame.depthView = vk::raii::ImageView(
+                context.device(),
+                vk::ImageViewCreateInfo{.image = *frame.depthImage,
+                                        .viewType = vk::ImageViewType::e2D,
+                                        .format = depthFormat,
+                                        .subresourceRange = {vk::ImageAspectFlagBits::eDepth,
+                                                             0, 1, 0, 1}});
         }
     }
 
@@ -79,13 +457,41 @@ struct Renderer::Impl {
                                                                              : nullptr;
         swapchainWindowSize = size;
         outOfDate = false;
+        if (swapchain) {
+            if (swapchain->format() != pipelineFormat) createPipelines(swapchain->format());
+            createDepthImages(swapchain->extent());
+        }
     }
 
-    void record(const vk::raii::CommandBuffer& commands, std::uint32_t imageIndex,
-                const FrameData& data) const {
+    void writeUniform(Frame& frame, const FrameData& data) {
+        FrameUniform uniform;
+        uniform.view = data.view;
+        uniform.projection = data.projection;
+        uniform.cameraPosition = {data.cameraPosition, 1.0f};
+        uniform.ambient = {data.ambientLight, 1.0f};
+        uniform.fog = {data.fogColor, data.fogDensity};
+        const std::size_t count = std::min(data.lights.size(), FrameData::kMaxLights);
+        uniform.lightCount = {static_cast<int>(count), 0, 0, 0};
+        for (std::size_t i = 0; i < count; ++i) {
+            const Light& light = data.lights[i];
+            uniform.lightData[i * 4 + 0] = {light.position,
+                                            static_cast<float>(static_cast<int>(light.type))};
+            uniform.lightData[i * 4 + 1] = {glm::normalize(light.direction), light.range};
+            uniform.lightData[i * 4 + 2] = {light.color, light.intensity};
+            uniform.lightData[i * 4 + 3] = {std::cos(glm::radians(light.innerAngleDegrees)),
+                                            std::cos(glm::radians(light.outerAngleDegrees)),
+                                            0.0f, 0.0f};
+        }
+        std::memcpy(frame.uniformMapped, &uniform, sizeof(uniform));
+    }
+
+    void record(Frame& frame, std::uint32_t imageIndex, const FrameData& data,
+                GpuBuffer* screenshotBuffer) {
         using Stage = vk::PipelineStageFlagBits2;
         using Access = vk::AccessFlagBits2;
         const vk::Image image = swapchain->image(imageIndex);
+        const vk::Extent2D extent = swapchain->extent();
+        const auto& commands = frame.commands;
 
         commands.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 
@@ -95,6 +501,13 @@ struct Renderer::Impl {
                    vk::ImageLayout::eColorAttachmentOptimal,
                    Stage::eColorAttachmentOutput, Access::eNone,
                    Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite);
+        transition(commands, *frame.depthImage, vk::ImageLayout::eUndefined,
+                   vk::ImageLayout::eDepthAttachmentOptimal,
+                   Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                   Access::eDepthStencilAttachmentWrite,
+                   Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                   Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite,
+                   vk::ImageAspectFlagBits::eDepth);
 
         const auto& c = data.clearColor;
         const vk::RenderingAttachmentInfo color{
@@ -105,21 +518,147 @@ struct Renderer::Impl {
             .clearValue = vk::ClearValue{vk::ClearColorValue{
                 std::array<float, 4>{c.r, c.g, c.b, c.a}}},
         };
+        const vk::RenderingAttachmentInfo depth{
+            .imageView = *frame.depthView,
+            .imageLayout = vk::ImageLayout::eDepthAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eDontCare,
+            .clearValue = vk::ClearValue{vk::ClearDepthStencilValue{1.0f, 0}},
+        };
         commands.beginRendering(vk::RenderingInfo{
-            .renderArea = {{0, 0}, swapchain->extent()},
+            .renderArea = {{0, 0}, extent},
             .layerCount = 1,
             .colorAttachmentCount = 1,
             .pColorAttachments = &color,
+            .pDepthAttachment = &depth,
         });
-        // Draw calls go here (next milestone).
+
+        // Negative height: the one and only Y-flip between Nebula's right-handed
+        // world (+Y up) and Vulkan's framebuffer (+Y down).
+        commands.setViewport(0, vk::Viewport{.x = 0.0f,
+                                             .y = static_cast<float>(extent.height),
+                                             .width = static_cast<float>(extent.width),
+                                             .height = -static_cast<float>(extent.height),
+                                             .minDepth = 0.0f,
+                                             .maxDepth = 1.0f});
+        commands.setScissor(0, vk::Rect2D{{0, 0}, extent});
+        commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0,
+                                    *frame.descriptors, nullptr);
+
+        drawItems(commands, data);
         commands.endRendering();
 
-        transition(commands, image, vk::ImageLayout::eColorAttachmentOptimal,
-                   vk::ImageLayout::ePresentSrcKHR,
-                   Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
-                   Stage::eColorAttachmentOutput, Access::eNone);
-
+        if (screenshotBuffer) {
+            transition(commands, image, vk::ImageLayout::eColorAttachmentOptimal,
+                       vk::ImageLayout::eTransferSrcOptimal,
+                       Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
+                       Stage::eTransfer, Access::eTransferRead);
+            commands.copyImageToBuffer(
+                image, vk::ImageLayout::eTransferSrcOptimal, *screenshotBuffer->buffer,
+                vk::BufferImageCopy{.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                                    .imageExtent = {extent.width, extent.height, 1}});
+            transition(commands, image, vk::ImageLayout::eTransferSrcOptimal,
+                       vk::ImageLayout::ePresentSrcKHR,
+                       Stage::eTransfer, Access::eTransferRead,
+                       Stage::eColorAttachmentOutput, Access::eNone);
+        } else {
+            transition(commands, image, vk::ImageLayout::eColorAttachmentOptimal,
+                       vk::ImageLayout::ePresentSrcKHR,
+                       Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite,
+                       Stage::eColorAttachmentOutput, Access::eNone);
+        }
         commands.end();
+    }
+
+    void drawItems(const vk::raii::CommandBuffer& commands, const FrameData& data) {
+        stats = {};
+        stats.activeLights = static_cast<std::uint32_t>(
+            std::min(data.lights.size(), FrameData::kMaxLights));
+        stats.loadedMeshes = meshCache.size();
+        stats.viewportWidth = swapchain->extent().width;
+        stats.viewportHeight = swapchain->extent().height;
+
+        const Frustum frustum{data.projection * data.view};
+        struct Queued {
+            const DrawItem* item;
+            float distance;
+        };
+        std::vector<Queued> opaque;
+        std::vector<Queued> transparent;
+        for (const DrawItem& item : data.items) {
+            if (!item.mesh || item.mesh->vertices.empty()) continue;
+            const Bounds bounds = item.mesh->bounds();
+            const glm::vec3 center = glm::vec3{item.model * glm::vec4{bounds.center(), 1.0f}};
+            const float scale = std::max({glm::length(glm::vec3{item.model[0]}),
+                                          glm::length(glm::vec3{item.model[1]}),
+                                          glm::length(glm::vec3{item.model[2]})});
+            if (!frustum.intersectsSphere(center, bounds.radius() * scale)) {
+                ++stats.culledItems;
+                continue;
+            }
+            const float distance = glm::length(center - data.cameraPosition);
+            (item.material.albedo.a < 0.999f ? transparent : opaque).push_back({&item, distance});
+        }
+        // Transparent objects must draw back-to-front to blend correctly.
+        std::ranges::sort(transparent, [](const Queued& a, const Queued& b) {
+            return a.distance > b.distance;
+        });
+
+        const auto draw = [&](const DrawItem& item) {
+            const GpuMesh& gpu = gpuMesh(item.mesh);
+            const bool lines = item.mesh->topology == Topology::LineList;
+            const vk::raii::Pipeline& pipeline =
+                lines ? linePipeline
+                : data.wireframe && *wireframePipeline ? wireframePipeline
+                : item.material.albedo.a < 0.999f ? transparentPipeline
+                                                  : opaquePipeline;
+            commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+            const PushConstants push{.model = item.model,
+                                     .albedo = item.material.albedo,
+                                     .emissive = {item.material.emissive,
+                                                  item.material.emissiveIntensity},
+                                     .params = {item.material.roughness, item.material.metallic,
+                                                item.material.unlit ? 1.0f : 0.0f,
+                                                item.selected ? 1.0f : 0.0f}};
+            commands.pushConstants<PushConstants>(
+                *pipelineLayout,
+                vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, push);
+            commands.bindVertexBuffers(0, *gpu.vertices.buffer, vk::DeviceSize{0});
+            if (gpu.indexCount > 0) {
+                commands.bindIndexBuffer(*gpu.indices.buffer, 0, vk::IndexType::eUint32);
+                commands.drawIndexed(gpu.indexCount, 1, 0, 0, 0);
+            } else {
+                commands.draw(gpu.vertexCount, 1, 0, 0);
+            }
+            ++stats.drawCalls;
+            stats.vertices += gpu.vertexCount;
+            stats.triangles += static_cast<std::uint32_t>(item.mesh->triangleCount());
+        };
+        for (const Queued& queued : opaque) draw(*queued.item);
+        for (const Queued& queued : transparent) draw(*queued.item);
+        stats.loadedMeshes = meshCache.size();
+    }
+
+    void saveScreenshot(const GpuBuffer& buffer, vk::Extent2D extent, vk::Format format) {
+        const auto* pixels = static_cast<const std::uint8_t*>(
+            buffer.memory.mapMemory(0, buffer.size));
+        std::ofstream file{screenshotPath, std::ios::binary};
+        if (!file) {
+            log::error("Screenshot: cannot open '{}'", screenshotPath);
+            buffer.memory.unmapMemory();
+            return;
+        }
+        file << "P6\n" << extent.width << ' ' << extent.height << "\n255\n";
+        const bool bgra = format == vk::Format::eB8G8R8A8Srgb || format == vk::Format::eB8G8R8A8Unorm;
+        for (std::uint32_t i = 0; i < extent.width * extent.height; ++i) {
+            const std::uint8_t* pixel = pixels + i * 4;
+            const std::array<char, 3> rgb{static_cast<char>(pixel[bgra ? 2 : 0]),
+                                          static_cast<char>(pixel[1]),
+                                          static_cast<char>(pixel[bgra ? 0 : 2])};
+            file.write(rgb.data(), 3);
+        }
+        buffer.memory.unmapMemory();
+        log::info("Screenshot saved to {}", screenshotPath);
     }
 
     void draw(const FrameData& data) {
@@ -149,12 +688,29 @@ struct Renderer::Impl {
             return;
         }
 
+        // Upload new meshes before recording; uploads submit their own work.
+        for (const DrawItem& item : data.items)
+            if (item.mesh && !item.mesh->vertices.empty()) (void)gpuMesh(item.mesh);
+
         // Reset only once we know work will be submitted, or the next wait deadlocks.
         device.resetFences(*frame.finished);
 
         // 3. Record the commands.
+        writeUniform(frame, data);
+        std::optional<GpuBuffer> screenshot;
+        if (!screenshotPath.empty() && swapchain->screenshotSupported()) {
+            screenshot = createBuffer(
+                context,
+                static_cast<vk::DeviceSize>(swapchain->extent().width) *
+                    swapchain->extent().height * 4,
+                vk::BufferUsageFlagBits::eTransferDst,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        } else if (!screenshotPath.empty()) {
+            log::warn("Screenshot unsupported on this surface; skipping");
+            screenshotPath.clear();
+        }
         frame.pool.reset();
-        record(frame.commands, imageIndex, data);
+        record(frame, imageIndex, data, screenshot ? &*screenshot : nullptr);
 
         // 4. Submit: wait for the image, run, then signal semaphore and fence.
         const vk::SemaphoreSubmitInfo wait{
@@ -191,18 +747,38 @@ struct Renderer::Impl {
             outOfDate = true;
         }
 
+        if (screenshot) {
+            // Debugging path: wait for this frame, then read the pixels back.
+            if (device.waitForFences(*frame.finished, vk::True, forever) == vk::Result::eSuccess)
+                saveScreenshot(*screenshot, swapchain->extent(), swapchain->format());
+            screenshotPath.clear();
+        }
+
         frameIndex = (frameIndex + 1) % kFramesInFlight;
     }
 
     const Window& window;
     bool vsync;
-    // Destroyed bottom to top: swapchain, frames, then the device in the context.
+    // Destroyed bottom to top: pipelines/cache/swapchain, frames, then the
+    // device in the context. Do not reorder without thinking.
     VulkanContext context;
+    vk::Format depthFormat = vk::Format::eD32Sfloat;
+    vk::raii::DescriptorSetLayout descriptorLayout{nullptr};
+    vk::raii::DescriptorPool descriptorPool{nullptr};
+    vk::raii::PipelineLayout pipelineLayout{nullptr};
     std::array<Frame, kFramesInFlight> frames;
     std::unique_ptr<Swapchain> swapchain;
+    vk::Format pipelineFormat = vk::Format::eUndefined;
+    vk::raii::Pipeline opaquePipeline{nullptr};
+    vk::raii::Pipeline transparentPipeline{nullptr};
+    vk::raii::Pipeline wireframePipeline{nullptr};
+    vk::raii::Pipeline linePipeline{nullptr};
+    std::unordered_map<std::uint64_t, GpuMesh> meshCache;
     Extent swapchainWindowSize;
     std::size_t frameIndex = 0;
     bool outOfDate = false;
+    RenderStats stats;
+    std::string screenshotPath;
 };
 
 Renderer::Renderer(const Window& window, const RendererConfig& config)
@@ -218,6 +794,14 @@ Renderer::~Renderer() {
 
 void Renderer::drawFrame(const FrameData& frame) {
     impl_->draw(frame);
+}
+
+RenderStats Renderer::stats() const {
+    return impl_->stats;
+}
+
+void Renderer::requestScreenshot(std::string path) {
+    impl_->screenshotPath = std::move(path);
 }
 
 } // namespace nebula

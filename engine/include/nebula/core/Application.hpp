@@ -6,6 +6,8 @@
 #include "nebula/renderer/Renderer.hpp"
 
 #include <cstdint>
+#include <string>
+#include <utility>
 
 namespace nebula {
 
@@ -24,6 +26,19 @@ public:
     explicit Application(const ApplicationConfig& config);
 
     void run(Experiment& experiment);
+
+    // Runtime controls an experiment/editor can call (hold a pointer to the
+    // Application). These are the same switches the built-in keys flip.
+    void requestClose() { window_.requestClose(); }
+    void setPaused(bool paused) { timestep_.setPaused(paused); }
+    [[nodiscard]] bool paused() const { return timestep_.paused(); }
+    void singleStep() { timestep_.requestSingleStep(); }
+    void setTimeScale(double scale) { timestep_.setTimeScale(scale); }
+    [[nodiscard]] RenderStats renderStats() const { return renderer_.stats(); }
+    [[nodiscard]] Extent windowSize() const { return window_.windowSize(); }
+    [[nodiscard]] Extent pixelSize() const { return window_.pixelSize(); }
+    void setRelativeMouse(bool enabled) { window_.setRelativeMouse(enabled); }
+    void requestScreenshot(std::string path) { renderer_.requestScreenshot(std::move(path)); }
 
 private:
     void handleSimulationKeys(Experiment& experiment);

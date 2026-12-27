@@ -66,11 +66,11 @@ void Application::run(Experiment& experiment) {
         ++statsFrames;
         const double statsSeconds = std::chrono::duration<double>(now - statsStart).count();
         if (statsSeconds >= 0.5) {
-            window_.setTitle(std::format("{} | {:.0f} FPS | {:.2f} ms | {:g}x{}", title_,
-                                         statsFrames / statsSeconds,
-                                         1000.0 * statsSeconds / statsFrames,
-                                         timestep_.timeScale(),
-                                         timestep_.paused() ? " | PAUSED" : ""));
+            const RenderStats stats = renderer_.stats();
+            window_.setTitle(std::format(
+                "{} | {:.0f} FPS | {:.2f} ms | {} draws | {} tris | {:g}x{}", title_,
+                statsFrames / statsSeconds, 1000.0 * statsSeconds / statsFrames, stats.drawCalls,
+                stats.triangles, timestep_.timeScale(), timestep_.paused() ? " | PAUSED" : ""));
             statsStart = now;
             statsFrames = 0;
         }

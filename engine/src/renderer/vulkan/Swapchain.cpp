@@ -43,6 +43,11 @@ Swapchain::Swapchain(const VulkanContext& context, Extent windowPixels, bool vsy
     const auto surface = *context.surface();
     const auto caps = gpu.getSurfaceCapabilitiesKHR(surface);
     const auto format = chooseFormat(gpu.getSurfaceFormatsKHR(surface));
+    format_ = format.format;
+    // Transfer-source lets the renderer copy a frame out for screenshots.
+    screenshotSupported_ =
+        (caps.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc) ==
+        vk::ImageUsageFlagBits::eTransferSrc;
 
     // Windows dictates the size; some platforms (marked by UINT32_MAX) let us choose.
     if (caps.currentExtent.width != std::numeric_limits<std::uint32_t>::max()) {
@@ -65,7 +70,9 @@ Swapchain::Swapchain(const VulkanContext& context, Extent windowPixels, bool vsy
         .imageColorSpace = format.colorSpace,
         .imageExtent = extent_,
         .imageArrayLayers = 1,
-        .imageUsage = vk::ImageUsageFlagBits::eColorAttachment,
+        .imageUsage = vk::ImageUsageFlagBits::eColorAttachment |
+                      (screenshotSupported_ ? vk::ImageUsageFlagBits::eTransferSrc
+                                            : vk::ImageUsageFlags{}),
         .imageSharingMode = vk::SharingMode::eExclusive,
         .preTransform = caps.currentTransform,
         .compositeAlpha = chooseCompositeAlpha(caps.supportedCompositeAlpha),

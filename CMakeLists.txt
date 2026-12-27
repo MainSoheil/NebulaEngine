@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(Nebula VERSION 0.1.0 LANGUAGES CXX)
+project(Nebula VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,14 +13,18 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(NEBULA_BUILD_TESTS "Build the unit tests" ${PROJECT_IS_TOP_LEVEL})
+option(NEBULA_BUILD_SANDBOX "Build the sandbox editor/demo" ${PROJECT_IS_TOP_LEVEL})
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 include(cmake/NebulaDependencies.cmake)
 include(cmake/NebulaTargets.cmake)
+include(cmake/NebulaShaders.cmake)
 
 add_subdirectory(engine)
-add_subdirectory(sandbox)
+if(NEBULA_BUILD_SANDBOX)
+    add_subdirectory(sandbox)
+endif()
 
 if(NEBULA_BUILD_TESTS)
     enable_testing()

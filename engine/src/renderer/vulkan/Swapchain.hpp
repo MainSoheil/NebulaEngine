@@ -20,6 +20,8 @@ public:
 
     [[nodiscard]] const vk::raii::SwapchainKHR& handle() const { return handle_; }
     [[nodiscard]] vk::Extent2D extent() const { return extent_; }
+    [[nodiscard]] vk::Format format() const { return format_; }
+    [[nodiscard]] bool screenshotSupported() const { return screenshotSupported_; }
     [[nodiscard]] vk::Image image(std::uint32_t i) const { return images_[i]; }
     [[nodiscard]] vk::ImageView view(std::uint32_t i) const { return *views_[i]; }
     // Signalled when rendering to image i is done; presentation waits on it.
@@ -31,6 +33,8 @@ private:
     std::vector<vk::raii::ImageView> views_;
     std::vector<vk::raii::Semaphore> renderFinished_;
     vk::Extent2D extent_;
+    vk::Format format_ = vk::Format::eUndefined;
+    bool screenshotSupported_ = false;
 };
 
 } // namespace nebula

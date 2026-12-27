@@ -30,12 +30,13 @@ target_compile_definitions(nebula_vulkan INTERFACE
 # --- GLM ----------------------------------------------------------------------
 # Shipped inside the Vulkan SDK ("GLM headers" component). Header only.
 find_path(NEBULA_GLM_INCLUDE_DIR glm/glm.hpp
-    HINTS ${Vulkan_INCLUDE_DIRS} ENV VULKAN_SDK
+    HINTS ${Vulkan_INCLUDE_DIRS} ENV VULKAN_SDK ${CMAKE_PREFIX_PATH}
     PATH_SUFFIXES Include include
 )
 if(NOT NEBULA_GLM_INCLUDE_DIR)
-    message(FATAL_ERROR "glm/glm.hpp not found. Install the GLM component of the Vulkan SDK "
-                        "and check that VULKAN_SDK is set, or pass -DNEBULA_GLM_INCLUDE_DIR=<dir>.")
+    message(FATAL_ERROR "glm/glm.hpp not found. On Windows install the GLM component of the "
+                        "Vulkan SDK and check VULKAN_SDK; on Linux install libglm-dev. "
+                        "Or pass -DNEBULA_GLM_INCLUDE_DIR=<dir>.")
 endif()
 
 add_library(nebula_glm INTERFACE)

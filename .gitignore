@@ -4,3 +4,5 @@
 /.vscode/
 /.idea/
 /cmake-build-*/
+*.ppm
+*.nebula.user

@@ -205,6 +205,11 @@ void VulkanContext::createDevice() {
         .synchronization2 = vk::True,
         .dynamicRendering = vk::True,
     };
+    // Wireframe polygon mode is optional hardware support: query, then enable
+    // only if present. The renderer falls back gracefully without it.
+    fillModeNonSolid_ = physicalDevice_.getFeatures().fillModeNonSolid == vk::True;
+    const vk::PhysicalDeviceFeatures features{.fillModeNonSolid =
+                                                  fillModeNonSolid_ ? vk::True : vk::False};
     const std::array extensions{vk::KHRSwapchainExtensionName};
 
     device_ = vk::raii::Device(
@@ -215,6 +220,7 @@ void VulkanContext::createDevice() {
             .pQueueCreateInfos = &queueInfo,
             .enabledExtensionCount = static_cast<std::uint32_t>(extensions.size()),
             .ppEnabledExtensionNames = extensions.data(),
+            .pEnabledFeatures = &features,
         });
     queue_ = device_.getQueue(queueFamily_, 0);
 }
