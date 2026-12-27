@@ -1,16 +1,36 @@
 #pragma once
 
+#include <cstddef>
 #include <format>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
-// Deliberately tiny. If we outgrow it (files, filtering, threads), spdlog can replace
-// write() without touching any call site.
+// One logging entry point for the whole engine. Messages go to stderr and into
+// a bounded in-memory history, which is what the editor console displays.
+// Call sites never change if a bigger logger replaces write() later.
 namespace nebula::log {
 
-enum class Level { Info, Warning, Error };
+enum class Level { Debug, Info, Warning, Error };
+
+struct Entry {
+    Level level;
+    std::string message;
+};
 
 void write(Level level, std::string_view message);
+
+// Console support: the most recent entries, oldest first.
+[[nodiscard]] std::vector<Entry> history();
+void clearHistory();
+void setMinLevel(Level level); // messages below this are dropped entirely
+[[nodiscard]] std::size_t countAtLeast(Level level);
+
+template <class... Args>
+void debug(std::format_string<Args...> format, Args&&... args) {
+    write(Level::Debug, std::format(format, std::forward<Args>(args)...));
+}
 
 template <class... Args>
 void info(std::format_string<Args...> format, Args&&... args) {

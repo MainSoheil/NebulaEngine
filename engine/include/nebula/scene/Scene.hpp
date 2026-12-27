@@ -1,0 +1,72 @@
+#pragma once
+
+#include "nebula/renderer/FrameData.hpp"
+#include "nebula/renderer/Light.hpp"
+#include "nebula/renderer/Material.hpp"
+#include "nebula/renderer/Mesh.hpp"
+#include "nebula/scene/Camera.hpp"
+#include "nebula/scene/Transform.hpp"
+
+#include <cstdint>
+#include <deque>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace nebula {
+
+using EntityId = std::uint64_t;
+inline constexpr EntityId kNoEntity = 0;
+
+// One object in a scene. Deliberately a plain struct with optional parts
+// instead of a full ECS: at Nebula's scale this is easier to read, debug and
+// serialize, and a component system can grow out of it when a real need appears.
+struct Entity {
+    EntityId id = kNoEntity;
+    std::string name = "Entity";
+    EntityId parent = kNoEntity;
+    Transform transform;
+    MeshPtr mesh;                        // null = draws nothing (group, light, ...)
+    Material material;
+    std::optional<Light> light;
+    bool visible = true;
+    bool editorOnly = false; // grid/axes helpers: hidden in play mode
+};
+
+// Owns every entity and turns them into renderer FrameData. Scene code never
+// sees Vulkan or SDL; the renderer never sees entities.
+class Scene {
+public:
+    std::string name = "Scene";
+    Camera camera;
+    glm::vec4 clearColor{0.015f, 0.02f, 0.035f, 1.0f};
+    glm::vec3 ambientLight{0.12f, 0.13f, 0.16f};
+    glm::vec3 fogColor{0.015f, 0.02f, 0.035f};
+    float fogDensity = 0.0f; // 0 = fog off
+
+    Entity& create(std::string entityName, EntityId parent = kNoEntity);
+    Entity& createPrimitive(const std::string& primitive, glm::vec3 position = {0.0f, 0.0f, 0.0f});
+    Entity& createLight(std::string entityName, Light light, glm::vec3 position);
+    bool destroy(EntityId id); // destroys children too
+    Entity* find(EntityId id);
+    Entity* findByName(const std::string& name);
+    [[nodiscard]] const Entity* find(EntityId id) const;
+    [[nodiscard]] std::vector<Entity*> childrenOf(EntityId parent);
+    [[nodiscard]] bool setParent(EntityId id, EntityId newParent); // false if it would cycle
+    [[nodiscard]] glm::mat4 worldMatrix(EntityId id) const;
+    [[nodiscard]] glm::vec3 worldPosition(EntityId id) const;
+    // A deque, so Entity references stay valid when new entities are created.
+    [[nodiscard]] const std::deque<Entity>& entities() const { return entities_; }
+    [[nodiscard]] std::size_t size() const { return entities_.size(); }
+    void clear();
+
+    // Fill frame with everything visible. aspect = viewport width / height.
+    void buildFrame(FrameData& frame, float aspect, bool editorMode,
+                    EntityId selected = kNoEntity) const;
+
+private:
+    std::deque<Entity> entities_;
+    EntityId nextId_ = 1;
+};
+
+} // namespace nebula

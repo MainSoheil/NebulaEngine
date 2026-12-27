@@ -37,6 +37,9 @@ public:
 
     [[nodiscard]] bool minimized() const;
     [[nodiscard]] Extent pixelSize() const; // pixels, not DPI-scaled window units
+    [[nodiscard]] Extent windowSize() const; // window units; mouse coords use these
+    // Capture the mouse for fly-camera look (cursor hidden, deltas unbounded).
+    void setRelativeMouse(bool enabled);
 
     void setTitle(const std::string& title);
 
