@@ -16,10 +16,17 @@ operations, edit/play runtime state) with a keyboard/mouse sandbox front-end,
 text scene serialization, logging history/console data, render statistics,
 screenshots, Linux CMake presets, minimal example template, 12-part tutorial.
 
+**M3 – Textures & materials (0.3).** Image loading (vendored stb_image) and
+procedural texture generators with serializable descriptors; six PBR maps
+(base colour/normal/roughness/metallic/AO/emissive) with correct sRGB/linear
+handling, staging uploads, mip generation, anisotropic sampling, per-material
+descriptor sets with neutral fallbacks, derivative normal mapping, texture
+serialization, demo scene. Also: real edit/play isolation — Play snapshots
+the authored scene (deep copy incl. cloned meshes/textures), simulation
+mutates only the runtime copy, Stop restores the authored scene; editor
+mutations are refused while playing.
+
 ## Next (dependency order)
-- **M3 – Textures & descriptors.** Image loading, descriptor sets per material,
-  albedo/normal/roughness/metallic/AO/emissive maps, sampler anisotropy,
-  material assets. Unlocks real surfaces and glTF.
 - **M4 – ImGui editor panels.** Dear ImGui (SDL3 + Vulkan backends, dynamic
   rendering) as an opt-in CMake option: viewport, hierarchy, inspector,
   asset browser, console, profiler graphs — all bound to the existing

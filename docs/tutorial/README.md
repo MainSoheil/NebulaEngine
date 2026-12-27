@@ -1,7 +1,7 @@
 # Nebula Tutorial & Developer Guide
 
 Read in order; each part builds on the previous one and only describes
-features that exist in the current code (version 0.2).
+features that exist in the current code (version 0.3).
 
 1. [Introduction](01-introduction.md) — what Nebula is and how a frame flows.
 2. [Installation & setup](02-setup.md) — Windows/MinGW and Linux builds.
@@ -15,3 +15,4 @@ features that exist in the current code (version 0.2).
 10. [Debugging & performance](10-debugging.md) — logging, stats, validation, screenshots.
 11. [Advanced topics](11-advanced.md) — synchronization, culling, transparency, fog.
 12. [API reference & roadmap](12-api-roadmap.md) — public API at a glance, limitations.
+13. [Textures & descriptors](13-textures.md) — maps, colour space, uploads, descriptor sets.

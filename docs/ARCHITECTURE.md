@@ -1,4 +1,4 @@
-# Architecture (as of version 0.2)
+# Architecture (as of version 0.3)
 
 ## Modules and dependencies
 
@@ -54,7 +54,10 @@ Physics will plug into step 3 and must not include renderer headers.
 | Command pool / buffer | memory for, and a recorded list of, GPU commands | one per frame in flight |
 | Semaphores, fence | ordering (below) | per frame or per image |
 | Depth image/view | per-frame depth attachment | one per frame in flight, rebuilt on resize |
-| Uniform buffer + descriptor set | camera/lights/fog for the frame | one per frame in flight, host-mapped |
+| Uniform buffer + descriptor set 0 | camera/lights/fog for the frame | one per frame in flight, host-mapped |
+| Material descriptor set 1 | six combined image samplers per material | cached by texture id+version, pool of 512 |
+| GPU texture cache | image/memory/view per TextureData id+version, mip chain | renderer, until shutdown |
+| Sampler | trilinear, Repeat, ≤8× anisotropy (queried) | one shared by all textures |
 | Pipelines (opaque/transparent/wireframe/line) | fixed GPU state + shaders | rebuilt if swapchain format changes |
 | GPU mesh cache | vertex/index buffers per MeshData id+version | renderer, until shutdown |
 
@@ -117,4 +120,10 @@ In effect now:
   nowhere else (not in matrices or shaders). Front face is counter-clockwise
   under that flip.
 - Materials/lights are linear-space PBR (GGX + Lambert); max 8 lights/frame.
+- Texture colour space is decided by map role: base colour/emissive are sRGB
+  images, normal/roughness/metallic/AO are linear. Null maps bind neutral
+  fallbacks; scalars multiply maps. Push constants are at 128 bytes.
+- Edit/play: `Editor::play()` deep-copies the authored scene (cloned meshes
+  and textures, fresh ids); simulation mutates `activeScene()` only, editor
+  mutations are refused while playing/paused, `stop()` discards the copy.
 - Editor logic (`nebula::Editor`) is UI-free; front-ends bind to it (ADR 0002).

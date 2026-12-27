@@ -7,9 +7,10 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.2: scene/entities, primitives, PBR materials, 3 light types,
-editor core, serialization, stats, screenshots. Next: textures (M3), ImGui
-panels (M4) — see docs/ROADMAP.md. Tutorial: docs/tutorial/.
+Current version 0.3: scene/entities, primitives, PBR materials with six
+texture maps (stb_image + procedural, ADR 0004), 3 light types, editor core
+with edit/play snapshot isolation, serialization, stats, screenshots.
+Next: ImGui panels (M4) — see docs/ROADMAP.md. Tutorial: docs/tutorial/.
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.
@@ -19,6 +20,11 @@ panels (M4) — see docs/ROADMAP.md. Tutorial: docs/tutorial/.
   with a test before any UI binds to them (ADR 0002).
 - Shaders: edit assets/shaders/*.vert|frag; CMake compiles+embeds SPIR-V.
   Keep FrameUniform/PushConstants layouts in sync with GLSL (static_asserts).
+  Push constants are at the 128-byte limit; new per-object data needs a UBO.
+- Descriptors: set 0 = per-frame uniform, set 1 = per-material six maps.
+  Colour maps sRGB, data maps linear — decided by role, never by file type.
+- Edit/play: simulation mutates Editor::activeScene() only; authored scene
+  is never touched while playing (snapshot on play, discarded on stop).
 - Never link the Vulkan loader. No direct `vk*()` calls (`VK_NO_PROTOTYPES`).
 - Use `vk::raii` for ownership and designated initializers for Vulkan structs.
 - No `waitIdle` in the per-frame path. Fix every validation message.

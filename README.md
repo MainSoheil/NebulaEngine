@@ -1,11 +1,14 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.2** — a scene-based
-renderer with procedural geometry, PBR materials, directional/point/spot
-lighting, fog, transparency, frustum culling, an editor core with picking and
-gizmos (keyboard/mouse front-end in the sandbox), text scene files, render
-statistics and screenshots, on top of the milestone-1 Vulkan foundation.
+Vulkan and to run experiments. **Current state: version 0.3** — a scene-based
+renderer with procedural geometry, PBR materials with full texture maps
+(base colour, normal, roughness, metallic, AO, emissive; file loading via
+vendored stb_image plus procedural generators), directional/point/spot
+lighting, fog, transparency, frustum culling, an editor core with picking,
+gizmos and real edit/play scene isolation (keyboard/mouse front-end in the
+sandbox), text scene files, render statistics and screenshots, on top of
+the milestone-1 Vulkan foundation.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -32,7 +35,8 @@ Prerequisites and troubleshooting: [docs/tutorial/02-setup.md](docs/tutorial/02-
 - **Editor:** Left click select, Left-drag manipulate, `1/2/3` translate/
   rotate/scale, `X/Y/Z` axis constraint, `F` focus, `C`/`V` create cube/sphere,
   `Ctrl+D` duplicate, `Delete` remove
-- **View:** `Tab` edit/play, `G` grid, `F1` wireframe, `F2` screenshot,
+- **View:** `Tab` play/stop (runtime snapshot), `P` pause/resume, `G` grid,
+  `F1` wireframe, `F2` screenshot,
   `H` hierarchy + stats
 - **Simulation:** `Space` pause, `N` step, `Up/Down` speed, `R` reset, `Esc` quit
 
@@ -48,7 +52,8 @@ sandbox/                 demo scene + editor front-end
 examples/minimal/        copy-me starter project
 assets/shaders/          GLSL sources
 tests/                   GPU-free unit tests
-docs/tutorial/           12-part tutorial & developer guide
+docs/tutorial/           13-part tutorial & developer guide
+third_party/stb/         vendored stb_image (public domain)
 ```
 
 ## Documentation
