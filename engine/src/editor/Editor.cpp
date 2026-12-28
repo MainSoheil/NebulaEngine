@@ -124,9 +124,12 @@ bool Editor::play() {
     runtimePhysics_.emplace(*runtimeScene_);
     runtime = RuntimeState::Playing;
     stepRequested_ = false;
-    log::info("Editor: play (runtime snapshot of {} entities, {} physics bodies; "
-              "authored scene preserved)",
-              runtimeScene_->size(), runtimePhysics_->bodyCount());
+    log::info("Editor: play (runtime snapshot of {} entities, {} physics bodies, "
+              "{} joints, {} cloth, {} soft bodies; authored scene preserved)",
+              runtimeScene_->size(), runtimePhysics_->bodyCount(),
+              runtimePhysics_->jointCount(),
+              runtimePhysics_->world().cloths().size(),
+              runtimePhysics_->world().softBodies().size());
     return true;
 }
 
@@ -179,6 +182,36 @@ void Editor::setPhysics(EntityId id,
     if (!entity) return;
     recordHistory(component ? "Edit physics" : "Remove physics");
     entity->physics = component;
+}
+
+void Editor::setJoints(EntityId id, std::vector<physics::JointComponent> joints) {
+    if (!scene || refuseMutation("joint edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(joints.empty() ? "Remove joints" : "Edit joints");
+    entity->joints = std::move(joints);
+}
+
+void Editor::setCloth(EntityId id, std::optional<physics::ClothComponent> component) {
+    if (!scene || refuseMutation("cloth edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(component ? "Edit cloth" : "Remove cloth");
+    entity->cloth = component;
+    if (component) {
+        entity->mesh = physics::makeClothPreviewMesh(*component);
+        entity->material.doubleSided = true; // a sheet seen from behind
+    }
+}
+
+void Editor::setSoftBody(EntityId id,
+                         std::optional<physics::SoftBodyComponent> component) {
+    if (!scene || refuseMutation("soft body edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(component ? "Edit soft body" : "Remove soft body");
+    entity->softBody = component;
+    if (component) entity->mesh = physics::makeSoftBodyPreviewMesh(*component);
 }
 
 void Editor::setPhysicsSettings(const physics::PhysicsSettings& settings) {

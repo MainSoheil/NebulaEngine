@@ -2026,6 +2026,226 @@ void physicsM8Determinism() {
 
 } // namespace
 
+void physicsM8SceneIsolation() {
+    Scene scene;
+    Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
+    ground.name = "Ground";
+    physics::PhysicsComponent plane;
+    plane.type = physics::BodyType::Static;
+    plane.shape = physics::ShapeType::Plane;
+    ground.physics = plane;
+    // Pendulum bob hanging from a world anchor by a ball-socket joint.
+    Entity& bob = scene.createPrimitive("Sphere", {1.2f, 2.6f, 0.0f});
+    bob.name = "Bob";
+    physics::PhysicsComponent bobBody;
+    bobBody.radius = 0.25;
+    bobBody.mass = 2.0;
+    bobBody.allowSleep = false;
+    bob.physics = bobBody;
+    physics::JointComponent joint;
+    joint.type = physics::JointType::BallSocket;
+    joint.target = ""; // world frame
+    joint.anchor = {-1.2, 1.4, 0.0}; // local offset reaching the anchor point
+    joint.targetAnchor = {0.0, 4.0, 0.0};
+    bob.joints.push_back(joint);
+    // Cloth flag, top row pinned, wind blowing.
+    Entity& flag = scene.create("Flag");
+    flag.transform.position = {-2.0f, 3.0f, 0.0f};
+    physics::ClothComponent cloth;
+    cloth.definition.columns = 9;
+    cloth.definition.rows = 7;
+    cloth.definition.spacing = 0.12;
+    cloth.definition.pinTopRow = true;
+    cloth.definition.windVelocity = {0.0, 0.0, 4.0};
+    flag.cloth = cloth;
+    flag.mesh = physics::makeClothPreviewMesh(cloth);
+    const std::uint64_t authoredMeshId = flag.mesh->id();
+    const glm::vec3 authoredVertex = flag.mesh->vertices.back().position;
+    // Soft jelly cube.
+    Entity& jelly = scene.create("Jelly");
+    jelly.transform.position = {2.2f, 1.6f, 0.0f};
+    physics::SoftBodyComponent soft;
+    soft.definition.size = {0.8, 0.8, 0.8};
+    soft.definition.resolution = 4;
+    jelly.softBody = soft;
+    jelly.mesh = physics::makeSoftBodyPreviewMesh(soft);
+
+    Editor editor;
+    editor.scene = &scene;
+    CHECK(editor.play());
+    for (int i = 0; i < 240; ++i) editor.stepPhysics(1.0 / 120.0);
+    const auto diagnostics = editor.physicsDiagnostics();
+    CHECK(diagnostics.has_value());
+    if (diagnostics) {
+        CHECK(diagnostics->jointCount == 1);
+        CHECK(diagnostics->cloth.size() == 1);
+        CHECK(diagnostics->softBodies.size() == 1);
+        CHECK(diagnostics->maxConstraintError < 0.01);
+        if (!diagnostics->softBodies.empty())
+            CHECK(diagnostics->softBodies[0].volumeRatio > 0.8);
+    }
+    Scene* runtime = editor.activeScene();
+    const Entity* runtimeBob = runtime->findByName("Bob");
+    CHECK(runtimeBob != nullptr);
+    if (runtimeBob) {
+        // Still on its 2.03 m tether from the anchor, and it swung.
+        const float distance =
+            glm::length(runtimeBob->transform.position - glm::vec3{0.0f, 4.0f, 0.0f});
+        CHECK(std::abs(distance - std::sqrt(1.2f * 1.2f + 1.4f * 1.4f)) < 0.05f);
+    }
+    const Entity* runtimeFlag = runtime->findByName("Flag");
+    CHECK(runtimeFlag && runtimeFlag->mesh);
+    if (runtimeFlag && runtimeFlag->mesh) {
+        CHECK(runtimeFlag->mesh->vertices.size() == 63u);
+        // Dynamic mesh: world-space vertices, version bumped by stepping,
+        // and the free corner blew downwind (+Z) from its authored place.
+        CHECK(runtimeFlag->mesh->version() > 1);
+        CHECK(runtimeFlag->mesh->vertices.back().position.z > 0.05f);
+        CHECK(runtimeFlag->mesh->id() != authoredMeshId); // snapshot clone
+    }
+    const Entity* runtimeJelly = runtime->findByName("Jelly");
+    CHECK(runtimeJelly && runtimeJelly->mesh);
+    if (runtimeJelly && runtimeJelly->mesh)
+        CHECK(runtimeJelly->mesh->vertices.size() == 64u);
+    // Authored scene untouched: transforms, preview mesh, components.
+    CHECK(nearVec(scene.findByName("Bob")->transform.position, {1.2f, 2.6f, 0.0f}));
+    CHECK(scene.findByName("Flag")->mesh->id() == authoredMeshId);
+    CHECK(nearVec(scene.findByName("Flag")->mesh->vertices.back().position,
+                  authoredVertex));
+    CHECK(scene.findByName("Bob")->joints.size() == 1);
+    CHECK(editor.stop());
+    CHECK(nearVec(scene.findByName("Bob")->transform.position, {1.2f, 2.6f, 0.0f}));
+
+    // Undoable joint/cloth/soft edits through the Editor setters.
+    const EntityId bobId = scene.findByName("Bob")->id;
+    editor.setJoints(bobId, {});
+    CHECK(scene.find(bobId)->joints.empty());
+    CHECK(editor.undo());
+    CHECK(scene.find(bobId)->joints.size() == 1);
+    const EntityId flagId = scene.findByName("Flag")->id;
+    editor.setCloth(flagId, std::nullopt);
+    CHECK(!scene.find(flagId)->cloth.has_value());
+    CHECK(editor.undo());
+    CHECK(scene.find(flagId)->cloth.has_value());
+    CHECK(scene.find(flagId)->mesh != nullptr); // preview restored by undo
+}
+
+void physicsM8Serialization() {
+    Scene scene;
+    scene.physics.solverIterations = 20;
+    scene.physics.contactMargin = 0.01;
+    scene.physics.enableCcd = false;
+    Entity& frame = scene.createPrimitive("Cube", {0.0f, 2.0f, 0.0f});
+    frame.name = "Frame";
+    physics::PhysicsComponent frameBody;
+    frameBody.type = physics::BodyType::Static;
+    frameBody.shape = physics::ShapeType::Box;
+    frame.physics = frameBody;
+    Entity& door = scene.createPrimitive("Cube", {0.6f, 2.0f, 0.0f});
+    door.name = "Door";
+    physics::PhysicsComponent doorBody;
+    doorBody.shape = physics::ShapeType::Capsule;
+    doorBody.capsuleHalfHeight = 0.7;
+    doorBody.ccd = false;
+    door.physics = doorBody;
+    physics::JointComponent hinge;
+    hinge.type = physics::JointType::Hinge;
+    hinge.target = "Frame";
+    hinge.anchor = {-0.6, 0.0, 0.0};
+    hinge.targetAnchor = {0.0, 0.0, 0.0};
+    hinge.axis = {0.0, 1.0, 0.0};
+    hinge.targetAxis = {0.0, 1.0, 0.0};
+    hinge.enableLimits = true;
+    hinge.minLimit = -0.5;
+    hinge.maxLimit = 1.2;
+    hinge.breakForce = 500.0;
+    door.joints.push_back(hinge);
+    physics::JointComponent spring;
+    spring.type = physics::JointType::Spring;
+    spring.target = "";
+    spring.targetAnchor = {0.0, 5.0, 0.0};
+    spring.stiffness = 42.0;
+    spring.damping = 0.7;
+    spring.restLength = 1.5;
+    door.joints.push_back(spring);
+    Entity& flag = scene.create("Flag");
+    flag.transform.position = {-2.0f, 3.0f, 0.0f};
+    flag.material.doubleSided = true;
+    physics::ClothComponent cloth;
+    cloth.definition.columns = 12;
+    cloth.definition.rows = 8;
+    cloth.definition.spacing = 0.09;
+    cloth.definition.windVelocity = {1.0, 0.0, 3.0};
+    cloth.definition.pinnedIndices = {0, 12, 24};
+    flag.cloth = cloth;
+    flag.mesh = physics::makeClothPreviewMesh(cloth);
+    Entity& jelly = scene.create("Jelly");
+    jelly.transform.position = {2.0f, 1.5f, 0.0f};
+    physics::SoftBodyComponent soft;
+    soft.definition.resolution = 5;
+    soft.definition.size = {0.9, 0.7, 0.9};
+    soft.definition.compliance = 4e-6;
+    soft.definition.initialVelocity = {0.5, 0.0, 0.0};
+    jelly.softBody = soft;
+    jelly.mesh = physics::makeSoftBodyPreviewMesh(soft);
+
+    const std::string text = serializeScene(scene);
+    // New keys are appended after the physics keys (older builds stop at
+    // the first unknown key and keep everything before it).
+    CHECK(text.find("physics dynamic capsule") < text.find("joint hinge"));
+    Scene loaded = deserializeScene(text);
+    CHECK(loaded.physics.solverIterations == 20);
+    CHECK(!loaded.physics.enableCcd);
+    CHECK(std::abs(loaded.physics.contactMargin - 0.01) < 1e-9);
+    const Entity* loadedDoor = loaded.findByName("Door");
+    CHECK(loadedDoor && loadedDoor->physics.has_value());
+    if (loadedDoor && loadedDoor->physics) {
+        CHECK(loadedDoor->physics->shape == physics::ShapeType::Capsule);
+        CHECK(std::abs(loadedDoor->physics->capsuleHalfHeight - 0.7) < 1e-9);
+        CHECK(!loadedDoor->physics->ccd);
+    }
+    CHECK(loadedDoor && loadedDoor->joints.size() == 2);
+    if (loadedDoor && loadedDoor->joints.size() == 2) {
+        const physics::JointComponent& loadedHinge = loadedDoor->joints[0];
+        CHECK(loadedHinge.type == physics::JointType::Hinge);
+        CHECK(loadedHinge.target == "Frame");
+        CHECK(loadedHinge.enableLimits);
+        CHECK(std::abs(loadedHinge.minLimit - (-0.5)) < 1e-9);
+        CHECK(std::abs(loadedHinge.maxLimit - 1.2) < 1e-9);
+        CHECK(std::abs(loadedHinge.breakForce - 500.0) < 1e-6);
+        CHECK(std::abs(loadedHinge.anchor.x - (-0.6)) < 1e-6); // vec3 keys parse as float
+        const physics::JointComponent& loadedSpring = loadedDoor->joints[1];
+        CHECK(loadedSpring.type == physics::JointType::Spring);
+        CHECK(loadedSpring.target.empty());
+        CHECK(std::abs(loadedSpring.stiffness - 42.0) < 1e-9);
+        CHECK(std::abs(loadedSpring.restLength - 1.5) < 1e-9);
+    }
+    const Entity* loadedFlag = loaded.findByName("Flag");
+    CHECK(loadedFlag && loadedFlag->cloth.has_value());
+    CHECK(loadedFlag && loadedFlag->mesh != nullptr); // preview regenerated
+    if (loadedFlag && loadedFlag->cloth) {
+        CHECK(loadedFlag->cloth->definition.columns == 12);
+        CHECK(loadedFlag->cloth->definition.pinnedIndices.size() == 3);
+        CHECK(std::abs(loadedFlag->cloth->definition.windVelocity.z - 3.0) < 1e-9);
+    }
+    const Entity* loadedJelly = loaded.findByName("Jelly");
+    CHECK(loadedJelly && loadedJelly->softBody.has_value());
+    CHECK(loadedJelly && loadedJelly->mesh != nullptr);
+    if (loadedJelly && loadedJelly->softBody) {
+        CHECK(loadedJelly->softBody->definition.resolution == 5);
+        CHECK(std::abs(loadedJelly->softBody->definition.compliance - 4e-6) < 1e-12);
+        CHECK(std::abs(loadedJelly->softBody->definition.size.y - 0.7) < 1e-6);
+    }
+    // The loaded scene actually builds joints/cloth/soft at Play.
+    Scene runtime = loaded.clone();
+    physics::ScenePhysics bridge(runtime);
+    CHECK(bridge.jointCount() == 2);
+    CHECK(bridge.world().cloths().size() == 1);
+    CHECK(bridge.world().softBodies().size() == 1);
+    for (int i = 0; i < 60; ++i) bridge.step(runtime, 1.0 / 120.0);
+    CHECK(bridge.world().diagnostics().jointCount == 2);
+}
+
 int main() {
     transformBasics();
     cameraBasics();
@@ -2070,6 +2290,8 @@ int main() {
     physicsCloth();
     physicsSoftBody();
     physicsM8Determinism();
+    physicsM8SceneIsolation();
+    physicsM8Serialization();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

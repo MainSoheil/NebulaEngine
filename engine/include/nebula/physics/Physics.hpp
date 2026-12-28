@@ -422,6 +422,55 @@ private:
     double restVolume_ = 0.0;
 };
 
+// --- Authored scene components (M8 part 2) --------------------------------
+// Plain data on Entity, following PhysicsComponent: the serializer writes
+// them, the editor inspector edits them, and ScenePhysics turns them into
+// runtime joints/cloth/soft bodies at Play. Simulation state never lives
+// here, so the authored scene survives Play untouched (snapshot isolation).
+
+// One authored joint. The owning entity is body A; `target` names body B.
+// An empty target means the world frame (a pendulum anchor needs no dummy
+// body). targetEntity is the editor's stable id reference; serialization
+// writes the name (ids do not survive a save/load), and the bridge prefers
+// a live id, then falls back to the name. Anchors/axes are local to each
+// body (world values when that side is the world frame).
+struct JointComponent {
+    JointType type = JointType::BallSocket;
+    std::string target;                  // entity name; empty = world
+    std::uint64_t targetEntity = 0;      // entity id; 0 = resolve by name
+    Vec3 anchor{0.0, 0.0, 0.0};          // local to the owning body
+    Vec3 targetAnchor{0.0, 0.0, 0.0};    // local to target (world if none)
+    Vec3 axis{0.0, 0.0, 1.0};            // Hinge/Prismatic, local to owner
+    Vec3 targetAxis{0.0, 0.0, 1.0};      // Hinge/Prismatic, local to target
+    double restLength = -1.0;            // Distance/Spring; < 0 = at Play
+    bool enableLimits = false;
+    double minLimit = 0.0;               // hinge rad / prismatic+distance m
+    double maxLimit = 0.0;
+    double stiffness = 100.0;            // Spring, N/m
+    double damping = 1.0;                // Spring, N s/m
+    double breakForce = std::numeric_limits<double>::infinity();
+    double baumgarte = 0.2;
+};
+
+// Authored cloth. The entity transform places it: position is particle
+// (0,0) (top-left by convention), rotation maps local +X to the grid's
+// right direction and local -Y to its down direction, so an unrotated
+// cloth hangs in the XY plane facing +Z. definition.origin/right/down are
+// overwritten from the transform at Play; everything else is authored.
+// Keep cloth entities at the scene root: at Play the bridge writes world
+// particle positions into a dynamic mesh and resets the runtime entity
+// transform to identity.
+struct ClothComponent {
+    ClothDefinition definition;
+};
+
+// Authored soft body. The entity position is the lattice centre at Play
+// (definition.center is overwritten from the transform; entity scale
+// multiplies definition.size). Root-level, like cloth.
+struct SoftBodyComponent {
+    SoftBodyDefinition definition;
+};
+
 struct Diagnostics {
     double kineticEnergy = 0.0;    // rigid bodies, translational+rotational
     double potentialEnergy = 0.0;  // uniform field + softened N-body

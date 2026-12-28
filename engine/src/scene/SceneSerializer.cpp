@@ -1,6 +1,7 @@
 #include "nebula/scene/SceneSerializer.hpp"
 
 #include "nebula/assets/ModelImporter.hpp"
+#include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/core/Log.hpp"
 #include "nebula/renderer/Texture.hpp"
 
@@ -129,6 +130,17 @@ const char* bodyTypeName(physics::BodyType type) {
     return "dynamic";
 }
 
+const char* jointTypeName(physics::JointType type) {
+    switch (type) {
+    case physics::JointType::Distance: return "distance";
+    case physics::JointType::BallSocket: return "ballSocket";
+    case physics::JointType::Hinge: return "hinge";
+    case physics::JointType::Prismatic: return "prismatic";
+    case physics::JointType::Spring: return "spring";
+    }
+    return "ballSocket";
+}
+
 const char* shapeTypeName(physics::ShapeType shape) {
     switch (shape) {
     case physics::ShapeType::Sphere: return "sphere";
@@ -220,13 +232,17 @@ std::string serializeScene(const Scene& scene) {
     // builds warn about and skip the unknown statement.
     const physics::PhysicsSettings& phys = scene.physics;
     out << std::format("physicsSettings gravity {:.6g} {:.6g} {:.6g} nBody {} G {:.6g} "
-                       "softening {:.6g} integrator {} fixedDt {:.6g}\n",
+                       "softening {:.6g} integrator {} fixedDt {:.6g} "
+                       "solverIterations {} jointIterations {} positionIterations {} "
+                       "contactMargin {:.6g} enableCcd {} warmStarting {}\n",
                        phys.gravity.x, phys.gravity.y, phys.gravity.z,
                        phys.nBodyGravity ? 1 : 0, phys.gravitationalConstant,
                        phys.softeningSquared,
                        phys.integrator == physics::Integrator::LeapfrogKdk ? "leapfrog"
                                                                            : "euler",
-                       phys.fixedDt);
+                       phys.fixedDt, phys.solverIterations, phys.jointIterations,
+                       phys.positionIterations, phys.contactMargin,
+                       phys.enableCcd ? 1 : 0, phys.warmStarting ? 1 : 0);
     const Camera& camera = scene.camera;
     out << std::format("camera position {:.4g} {:.4g} {:.4g} yaw {:.4g} pitch {:.4g} fov {:.4g} "
                        "near {:.4g} far {:.4g}\n",
@@ -251,9 +267,12 @@ std::string serializeScene(const Scene& scene) {
         if (modelEntity) {
             out << " model " << quoted(entity.modelSource) << " node " << entity.modelNode
                 << " primitive " << entity.modelPrimitive;
-        } else if (entity.mesh) {
+        } else if (entity.mesh && !entity.cloth && !entity.softBody) {
             out << " mesh " << entity.mesh->name;
         }
+        // Cloth/soft entities write no mesh name: their mesh is a preview
+        // regenerated from the component on load (and a dynamic simulation
+        // mesh during Play), never authored geometry.
         const glm::vec3 p = entity.transform.position;
         const glm::vec3 e = entity.transform.eulerDegrees();
         const glm::vec3 s = entity.transform.scale;
@@ -354,6 +373,57 @@ std::string serializeScene(const Scene& scene) {
                 c.initialVelocity.y, c.initialVelocity.z, c.initialAngularVelocity.x,
                 c.initialAngularVelocity.y, c.initialAngularVelocity.z,
                 c.collide ? 1 : 0, c.allowSleep ? 1 : 0, c.capsuleHalfHeight);
+            out << " ccd " << (c.ccd ? 1 : 0);
+        }
+        // Joints / cloth / soft body (M8) go after the physics keys, last
+        // on the line: an older build stops at the first unknown key and
+        // keeps everything before it. Joint targets serialize by entity
+        // name (empty = world frame), like parents.
+        for (const physics::JointComponent& joint : entity.joints) {
+            out << std::format(
+                " joint {} jointTarget {} jointAnchor {:.6g} {:.6g} {:.6g} "
+                "jointTargetAnchor {:.6g} {:.6g} {:.6g} jointAxis {:.6g} {:.6g} {:.6g} "
+                "jointTargetAxis {:.6g} {:.6g} {:.6g} jointRestLength {:.6g} "
+                "jointLimits {} {:.6g} {:.6g} jointStiffness {:.6g} jointDamping {:.6g} "
+                "jointBreakForce {:.6g} jointBaumgarte {:.6g}",
+                jointTypeName(joint.type), quoted(joint.target), joint.anchor.x,
+                joint.anchor.y, joint.anchor.z, joint.targetAnchor.x,
+                joint.targetAnchor.y, joint.targetAnchor.z, joint.axis.x, joint.axis.y,
+                joint.axis.z, joint.targetAxis.x, joint.targetAxis.y, joint.targetAxis.z,
+                joint.restLength, joint.enableLimits ? 1 : 0, joint.minLimit,
+                joint.maxLimit, joint.stiffness, joint.damping, joint.breakForce,
+                joint.baumgarte);
+        }
+        if (entity.cloth) {
+            const physics::ClothDefinition& d = entity.cloth->definition;
+            out << std::format(
+                " cloth {} {} {:.6g} clothParticleMass {:.6g} "
+                "clothStructuralCompliance {:.6g} clothShearCompliance {:.6g} "
+                "clothBendCompliance {:.6g} clothDamping {:.6g} "
+                "clothWind {:.6g} {:.6g} {:.6g} clothWindDrag {:.6g} "
+                "clothThickness {:.6g} clothFriction {:.6g} clothSubsteps {} "
+                "clothSelfCollision {} clothPinTopRow {} clothInitialVelocity "
+                "{:.6g} {:.6g} {:.6g} clothPinned {}",
+                d.columns, d.rows, d.spacing, d.particleMass, d.structuralCompliance,
+                d.shearCompliance, d.bendCompliance, d.damping, d.windVelocity.x,
+                d.windVelocity.y, d.windVelocity.z, d.windDrag, d.thickness, d.friction,
+                d.substeps, d.selfCollision ? 1 : 0, d.pinTopRow ? 1 : 0,
+                d.initialVelocity.x, d.initialVelocity.y, d.initialVelocity.z,
+                d.pinnedIndices.size());
+            for (const int index : d.pinnedIndices) out << ' ' << index;
+        }
+        if (entity.softBody) {
+            const physics::SoftBodyDefinition& d = entity.softBody->definition;
+            out << std::format(
+                " softBody {} {:.6g} {:.6g} {:.6g} softParticleMass {:.6g} "
+                "softCompliance {:.6g} softShearCompliance {:.6g} "
+                "softPressureCompliance {:.6g} softDamping {:.6g} "
+                "softThickness {:.6g} softFriction {:.6g} softSubsteps {} "
+                "softInitialVelocity {:.6g} {:.6g} {:.6g}",
+                d.resolution, d.size.x, d.size.y, d.size.z, d.particleMass,
+                d.compliance, d.shearCompliance, d.pressureCompliance, d.damping,
+                d.thickness, d.friction, d.substeps, d.initialVelocity.x,
+                d.initialVelocity.y, d.initialVelocity.z);
         }
         out << '\n';
     }
@@ -448,6 +518,18 @@ Scene deserializeScene(const std::string& text) {
                                   lineNumber, name);
                 } else if (key == "fixedDt")
                     scene.physics.fixedDt = reader.numberDouble();
+                else if (key == "solverIterations")
+                    scene.physics.solverIterations = static_cast<int>(reader.number());
+                else if (key == "jointIterations")
+                    scene.physics.jointIterations = static_cast<int>(reader.number());
+                else if (key == "positionIterations")
+                    scene.physics.positionIterations = static_cast<int>(reader.number());
+                else if (key == "contactMargin")
+                    scene.physics.contactMargin = reader.numberDouble();
+                else if (key == "enableCcd")
+                    scene.physics.enableCcd = reader.number() != 0.0f;
+                else if (key == "warmStarting")
+                    scene.physics.warmStarting = reader.number() != 0.0f;
                 else {
                     log::warn("scene line {}: ignoring unknown physicsSettings key '{}'",
                               lineNumber, key);
@@ -649,11 +731,128 @@ Scene deserializeScene(const std::string& text) {
                     entity.physics->allowSleep = reader.number() != 0.0f;
                 else if (key == "capsuleHalfHeight" && entity.physics)
                     entity.physics->capsuleHalfHeight = reader.numberDouble();
+                else if (key == "ccd" && entity.physics)
+                    entity.physics->ccd = reader.number() != 0.0f;
+                else if (key == "joint") {
+                    physics::JointComponent joint;
+                    const std::string type = reader.next();
+                    joint.type = type == "distance"    ? physics::JointType::Distance
+                                 : type == "hinge"     ? physics::JointType::Hinge
+                                 : type == "prismatic" ? physics::JointType::Prismatic
+                                 : type == "spring"    ? physics::JointType::Spring
+                                                       : physics::JointType::BallSocket;
+                    entity.joints.push_back(joint);
+                } else if (key == "jointTarget" && !entity.joints.empty())
+                    entity.joints.back().target = reader.next();
+                else if (key == "jointAnchor" && !entity.joints.empty()) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.joints.back().anchor = {v.x, v.y, v.z};
+                } else if (key == "jointTargetAnchor" && !entity.joints.empty()) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.joints.back().targetAnchor = {v.x, v.y, v.z};
+                } else if (key == "jointAxis" && !entity.joints.empty()) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.joints.back().axis = {v.x, v.y, v.z};
+                } else if (key == "jointTargetAxis" && !entity.joints.empty()) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.joints.back().targetAxis = {v.x, v.y, v.z};
+                } else if (key == "jointRestLength" && !entity.joints.empty())
+                    entity.joints.back().restLength = reader.numberDouble();
+                else if (key == "jointLimits" && !entity.joints.empty()) {
+                    entity.joints.back().enableLimits = reader.number() != 0.0f;
+                    entity.joints.back().minLimit = reader.numberDouble();
+                    entity.joints.back().maxLimit = reader.numberDouble();
+                } else if (key == "jointStiffness" && !entity.joints.empty())
+                    entity.joints.back().stiffness = reader.numberDouble();
+                else if (key == "jointDamping" && !entity.joints.empty())
+                    entity.joints.back().damping = reader.numberDouble();
+                else if (key == "jointBreakForce" && !entity.joints.empty())
+                    entity.joints.back().breakForce = reader.numberDouble();
+                else if (key == "jointBaumgarte" && !entity.joints.empty())
+                    entity.joints.back().baumgarte = reader.numberDouble();
+                else if (key == "cloth") {
+                    physics::ClothComponent cloth;
+                    cloth.definition.columns = static_cast<int>(reader.number());
+                    cloth.definition.rows = static_cast<int>(reader.number());
+                    cloth.definition.spacing = reader.numberDouble();
+                    cloth.definition.name = entity.name;
+                    entity.cloth = cloth;
+                } else if (key == "clothParticleMass" && entity.cloth)
+                    entity.cloth->definition.particleMass = reader.numberDouble();
+                else if (key == "clothStructuralCompliance" && entity.cloth)
+                    entity.cloth->definition.structuralCompliance =
+                        reader.numberDouble();
+                else if (key == "clothShearCompliance" && entity.cloth)
+                    entity.cloth->definition.shearCompliance = reader.numberDouble();
+                else if (key == "clothBendCompliance" && entity.cloth)
+                    entity.cloth->definition.bendCompliance = reader.numberDouble();
+                else if (key == "clothDamping" && entity.cloth)
+                    entity.cloth->definition.damping = reader.numberDouble();
+                else if (key == "clothWind" && entity.cloth) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.cloth->definition.windVelocity = {v.x, v.y, v.z};
+                } else if (key == "clothWindDrag" && entity.cloth)
+                    entity.cloth->definition.windDrag = reader.numberDouble();
+                else if (key == "clothThickness" && entity.cloth)
+                    entity.cloth->definition.thickness = reader.numberDouble();
+                else if (key == "clothFriction" && entity.cloth)
+                    entity.cloth->definition.friction = reader.numberDouble();
+                else if (key == "clothSubsteps" && entity.cloth)
+                    entity.cloth->definition.substeps =
+                        static_cast<int>(reader.number());
+                else if (key == "clothSelfCollision" && entity.cloth)
+                    entity.cloth->definition.selfCollision = reader.number() != 0.0f;
+                else if (key == "clothPinTopRow" && entity.cloth)
+                    entity.cloth->definition.pinTopRow = reader.number() != 0.0f;
+                else if (key == "clothInitialVelocity" && entity.cloth) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.cloth->definition.initialVelocity = {v.x, v.y, v.z};
+                } else if (key == "clothPinned" && entity.cloth) {
+                    const int count = static_cast<int>(reader.number());
+                    entity.cloth->definition.pinnedIndices.clear();
+                    for (int i = 0; i < count; ++i)
+                        entity.cloth->definition.pinnedIndices.push_back(
+                            static_cast<int>(reader.number()));
+                } else if (key == "softBody") {
+                    physics::SoftBodyComponent soft;
+                    soft.definition.resolution = static_cast<int>(reader.number());
+                    const glm::vec3 size = reader.vec3();
+                    soft.definition.size = {size.x, size.y, size.z};
+                    soft.definition.name = entity.name;
+                    entity.softBody = soft;
+                } else if (key == "softParticleMass" && entity.softBody)
+                    entity.softBody->definition.particleMass = reader.numberDouble();
+                else if (key == "softCompliance" && entity.softBody)
+                    entity.softBody->definition.compliance = reader.numberDouble();
+                else if (key == "softShearCompliance" && entity.softBody)
+                    entity.softBody->definition.shearCompliance = reader.numberDouble();
+                else if (key == "softPressureCompliance" && entity.softBody)
+                    entity.softBody->definition.pressureCompliance =
+                        reader.numberDouble();
+                else if (key == "softDamping" && entity.softBody)
+                    entity.softBody->definition.damping = reader.numberDouble();
+                else if (key == "softThickness" && entity.softBody)
+                    entity.softBody->definition.thickness = reader.numberDouble();
+                else if (key == "softFriction" && entity.softBody)
+                    entity.softBody->definition.friction = reader.numberDouble();
+                else if (key == "softSubsteps" && entity.softBody)
+                    entity.softBody->definition.substeps =
+                        static_cast<int>(reader.number());
+                else if (key == "softInitialVelocity" && entity.softBody) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.softBody->definition.initialVelocity = {v.x, v.y, v.z};
+                }
                 else {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line
                 }
             }
+            // Cloth/soft preview meshes are regenerated from the
+            // component (the serializer writes no mesh name for them).
+            if (entity.cloth && !entity.mesh)
+                entity.mesh = physics::makeClothPreviewMesh(*entity.cloth);
+            else if (entity.softBody && !entity.mesh)
+                entity.mesh = physics::makeSoftBodyPreviewMesh(*entity.softBody);
             if (haveModel && !modelResolved) {
                 // Incomplete reference (hand-edited file, or an unknown key
                 // stopped the line early): keep what was read so re-saving

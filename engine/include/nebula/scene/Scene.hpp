@@ -35,6 +35,15 @@ struct Entity {
     // when Play builds the runtime physics world; the simulation state
     // itself lives in physics::PhysicsWorld, never here.
     std::optional<physics::PhysicsComponent> physics;
+    // Authored joints (M8): each connects this entity's body to a target
+    // entity's body (or the world). Several per entity are allowed (a
+    // ragdoll torso). Built into runtime joints at Play by ScenePhysics.
+    std::vector<physics::JointComponent> joints;
+    // Authored cloth / soft body (M8). At Play the bridge replaces the
+    // entity mesh with a dynamic mesh driven by particle positions; in
+    // edit mode the mesh is a static preview of the authored shape.
+    std::optional<physics::ClothComponent> cloth;
+    std::optional<physics::SoftBodyComponent> softBody;
     bool visible = true;
     bool editorOnly = false; // grid/axes helpers: hidden in play mode
     // glTF import reference, for scene serialization: instead of writing
@@ -76,6 +85,7 @@ public:
     [[nodiscard]] glm::vec3 worldPosition(EntityId id) const;
     // A deque, so Entity references stay valid when new entities are created.
     [[nodiscard]] const std::deque<Entity>& entities() const { return entities_; }
+    [[nodiscard]] std::deque<Entity>& entities() { return entities_; }
     [[nodiscard]] std::size_t size() const { return entities_.size(); }
     void clear();
     // Deep copy for edit/play isolation: entities, camera and settings are

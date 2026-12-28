@@ -874,8 +874,15 @@ struct Renderer::Impl {
         const auto it = meshCache.find(mesh->id());
         if (it != meshCache.end() && it->second.version == mesh->version()) return it->second;
         if (it != meshCache.end()) {
-            // Replacing buffers the previous frame may still be reading.
-            context.device().waitIdle();
+            // Dynamic meshes (M8 cloth/soft bodies) bump their version
+            // every simulated frame, so replacing buffers must not stall
+            // the pipeline: retire the old buffers instead of waitIdle.
+            // They were last read by an earlier frame; prepareUploads()
+            // runs after the current slot's fence signalled, and the
+            // retired entry is destroyed one prepareUploads() later --
+            // by then the other slot's fence has also been waited on, so
+            // no in-flight frame can still reference them.
+            retiredMeshes.push_back({std::move(it->second), 1});
             meshCache.erase(it);
         }
         GpuMesh gpu;
@@ -1791,6 +1798,13 @@ struct Renderer::Impl {
     // Upload new meshes/textures before recording; uploads submit their own
     // work and must never happen mid-recording.
     void prepareUploads(const FrameData& data) {
+        // Destroy mesh buffers retired by a version bump (dynamic
+        // cloth/soft meshes) once every frame that could read them has
+        // finished: this call happens after the current slot's fence
+        // wait, so an entry retired during the previous frame is safe.
+        std::erase_if(retiredMeshes, [](RetiredMesh& retired) {
+            return --retired.framesLeft <= 0;
+        });
         for (const DrawItem& item : data.items) {
             if (item.mesh && !item.mesh->vertices.empty()) (void)gpuMesh(item.mesh);
             (void)materialSet(item.material);
@@ -2143,6 +2157,14 @@ struct Renderer::Impl {
     bool warnedPointSpotShadow = false;
     bool warnedExtraShadowLight = false;
     std::unordered_map<std::uint64_t, GpuMesh> meshCache;
+    // Replaced dynamic-mesh buffers awaiting safe destruction (see
+    // gpuMesh). Bounded in practice: one entry per dynamic mesh per
+    // frame, freed the next frame.
+    struct RetiredMesh {
+        GpuMesh mesh;
+        int framesLeft = 1;
+    };
+    std::vector<RetiredMesh> retiredMeshes;
     std::unordered_map<std::uint64_t, GpuTexture> textureCache;
     std::unordered_map<std::string, vk::raii::DescriptorSet> materialSets;
     TexturePtr fallbackWhite;

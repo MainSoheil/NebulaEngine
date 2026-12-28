@@ -101,6 +101,13 @@ public:
     // other inspector setters; refused while playing.
     void setPhysics(EntityId id, std::optional<physics::PhysicsComponent> component);
     void setPhysicsSettings(const physics::PhysicsSettings& settings);
+    // Joints / cloth / soft body (M8). Undoable like setPhysics; refused
+    // while playing. setCloth/setSoftBody also refresh the edit-mode
+    // preview mesh so the authored shape tracks the component.
+    void setJoints(EntityId id, std::vector<physics::JointComponent> joints);
+    void setCloth(EntityId id, std::optional<physics::ClothComponent> component);
+    void setSoftBody(EntityId id,
+                     std::optional<physics::SoftBodyComponent> component);
     // Step the runtime physics world by one fixed dt and write transforms
     // into the runtime scene. Front-ends call this from fixedUpdate while
     // playing (and once per single-step while paused). No-op in edit mode.
