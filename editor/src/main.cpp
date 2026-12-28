@@ -18,6 +18,7 @@
 #include "nebula/editor/Gizmo.hpp"
 #include "nebula/platform/Input.hpp"
 #include "nebula/platform/Window.hpp"
+#include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Renderer.hpp"
 #include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
@@ -94,6 +95,15 @@ const char* lightTypeName(LightType type) {
     case LightType::Directional: return "Directional";
     case LightType::Point: return "Point";
     case LightType::Spot: return "Spot";
+    }
+    return "Unknown";
+}
+
+const char* toneMappingName(ToneMapping mode) {
+    switch (mode) {
+    case ToneMapping::None: return "None";
+    case ToneMapping::Reinhard: return "Reinhard";
+    case ToneMapping::ACES: return "ACES";
     }
     return "Unknown";
 }
@@ -192,6 +202,8 @@ Scene makeBuiltInDemoScene() {
     sun.color = {1.0f, 0.95f, 0.85f};
     sun.intensity = 2.6f;
     sun.direction = glm::normalize(glm::vec3{-0.45f, -1.0f, -0.35f});
+    sun.castShadow = true; // M5: editor demo shows directional shadows
+    sun.shadowExtent = 8.0f;
     scene.createLight("Sun", sun, {0.0f, 8.0f, 0.0f});
 
     Light lamp;
@@ -1954,12 +1966,77 @@ private:
                     ImGui::TextDisabled("Cone angles apply to spot lights only.");
 
                 bool castShadow = light.castShadow;
-                ImGui::BeginDisabled(true);
-                ImGui::Checkbox("Cast Shadow", &castShadow);
-                ImGui::EndDisabled();
-                tooltip("Shadow mapping arrives in M5. The flag exists in the scene "
-                        "format but has no effect yet, so it is shown disabled rather "
-                        "than pretending to work.");
+                if (ImGui::Checkbox("Cast Shadow", &castShadow)) {
+                    instantEdit(castShadow ? "Enable Cast Shadow" : "Disable Cast Shadow",
+                                [&] { applyLight([&](Light& l) { l.castShadow = castShadow; }); });
+                }
+                tooltip("Directional lights render a shadow map (M5). Point and spot "
+                        "shadow maps are deferred: the flag is stored for them but "
+                        "has no effect yet.");
+                if (light.type == LightType::Directional) {
+                    // Shadow-map tuning. Shown for directional lights whether
+                    // or not casting is on, so settings can be prepared first;
+                    // they take effect when Cast Shadow is enabled.
+                    const std::string mapPreview =
+                        std::format("{} x {}", light.shadowMapSize, light.shadowMapSize);
+                    if (ImGui::BeginCombo("Shadow Map Size", mapPreview.c_str())) {
+                        for (const int size : {512, 1024, 2048, 4096}) {
+                            const std::string label = std::format("{} x {}", size, size);
+                            if (ImGui::Selectable(label.c_str(), light.shadowMapSize == size)) {
+                                instantEdit("Edit Shadow Map Size", [&] {
+                                    applyLight([&](Light& l) { l.shadowMapSize = size; });
+                                });
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    tooltip("Shadow map resolution. Larger is sharper and costs more "
+                            "GPU time and memory.");
+                    dragFloatField("Shadow Extent (m)", light.shadowExtent, 0.1f, 0.0f, 500.0f,
+                                   "Edit Shadow Extent", [&](float value) {
+                                       applyLight(
+                                           [&](Light& l) { l.shadowExtent = value; });
+                                   });
+                    if (light.shadowExtent <= 0.0f)
+                        ImGui::TextDisabled("Extent 0: auto-fit the scene bounds.");
+                    else
+                        ImGui::TextDisabled("Ortho half-extent around the scene centre; "
+                                            "smaller is sharper, outside is unshadowed.");
+                    // Bias values are far below the %.3f the shared field
+                    // helpers print, so these two drags spell out their
+                    // format. Same transaction pattern as dragFloatField.
+                    float shadowBias = light.shadowBias;
+                    const bool biasChanged = ImGui::DragFloat(
+                        "Shadow Bias", &shadowBias, 0.00005f, 0.0f, 0.05f, "%.5f");
+                    editBegin("Shadow Bias", "Edit Shadow Bias");
+                    if (biasChanged)
+                        applyLight([&](Light& l) { l.shadowBias = shadowBias; });
+                    editEnd("Shadow Bias");
+                    tooltip("Depth bias against shadow acne (stripes on lit surfaces). "
+                            "Too much detaches shadows from their casters.");
+                    float shadowNormalBias = light.shadowNormalBias;
+                    const bool normalBiasChanged = ImGui::DragFloat(
+                        "Shadow Normal Bias (m)", &shadowNormalBias, 0.002f, 0.0f, 1.0f,
+                        "%.4f");
+                    editBegin("Shadow Normal Bias (m)", "Edit Shadow Normal Bias");
+                    if (normalBiasChanged)
+                        applyLight(
+                            [&](Light& l) { l.shadowNormalBias = shadowNormalBias; });
+                    editEnd("Shadow Normal Bias (m)");
+                    tooltip("Offsets the shadow sample along the surface normal, in "
+                            "metres. The usual first fix for acne on angled surfaces.");
+                    sliderField("Shadow Filter Radius (texels)", light.shadowFilterRadius,
+                                0.0f, 4.0f, "Edit Shadow Filter Radius", [&](float value) {
+                                    applyLight([&](Light& l) {
+                                        l.shadowFilterRadius = value;
+                                    });
+                                });
+                    tooltip("PCF softening radius in shadow-map texels. 0 is a hard "
+                            "edge; larger is softer and blurrier.");
+                } else if (light.castShadow) {
+                    ImGui::TextDisabled("Point/spot shadow maps are deferred; only "
+                                        "directional lights cast shadows for now.");
+                }
                 if (ImGui::SmallButton("Remove Light")) {
                     instantEdit("Remove Light", [&] { editor_.setLight(id, std::nullopt); });
                     setStatus(std::format("Removed light from '{}'", display->name));
@@ -2133,6 +2210,72 @@ private:
         sliderField("Fog Density", scene_.fogDensity, 0.0f, 0.1f, "Edit Fog Density",
                     [&](float value) {
                         scene_.fogDensity = value;
+                        editor_.noteMutation();
+                    });
+
+        // Environment (M5): analytic sky gradient + the ambient light it
+        // produces. Same direct-write + noteMutation pattern as above, so
+        // snapshot undo covers these edits like every other scene setting.
+        ImGui::Separator();
+        ImGui::TextUnformatted("Environment");
+        bool skyEnabled = scene_.environment.skyEnabled;
+        if (ImGui::Checkbox("Sky Enabled", &skyEnabled)) {
+            instantEdit(skyEnabled ? "Enable Sky" : "Disable Sky", [&] {
+                scene_.environment.skyEnabled = skyEnabled;
+                editor_.noteMutation();
+            });
+        }
+        tooltip("Draw the sky gradient as the background. Off shows the clear "
+                "colour instead; the sky still lights the scene either way "
+                "(see Ambient Intensity).");
+        color3Field("Zenith Color", scene_.environment.zenithColor, "Edit Zenith Color",
+                    [&](glm::vec3 value) {
+                        scene_.environment.zenithColor = value;
+                        editor_.noteMutation();
+                    });
+        color3Field("Horizon Color", scene_.environment.horizonColor, "Edit Horizon Color",
+                    [&](glm::vec3 value) {
+                        scene_.environment.horizonColor = value;
+                        editor_.noteMutation();
+                    });
+        color3Field("Ground Color", scene_.environment.groundColor, "Edit Ground Color",
+                    [&](glm::vec3 value) {
+                        scene_.environment.groundColor = value;
+                        editor_.noteMutation();
+                    });
+        sliderField("Sky Intensity", scene_.environment.skyIntensity, 0.0f, 4.0f,
+                    "Edit Sky Intensity", [&](float value) {
+                        scene_.environment.skyIntensity = value;
+                        editor_.noteMutation();
+                    });
+        sliderField("Ambient Intensity", scene_.environment.ambientIntensity, 0.0f, 4.0f,
+                    "Edit Ambient Intensity", [&](float value) {
+                        scene_.environment.ambientIntensity = value;
+                        editor_.noteMutation();
+                    });
+        ImGui::TextDisabled("Ambient light comes from the sky colours above; "
+                            "Ambient Light is an extra flat term on top.");
+
+        // Post (M5): exposure + tone mapping of the HDR frame.
+        ImGui::Separator();
+        ImGui::TextUnformatted("Post Processing");
+        if (ImGui::BeginCombo("Tone Mapping", toneMappingName(scene_.post.toneMapping))) {
+            for (const ToneMapping mode :
+                 {ToneMapping::None, ToneMapping::Reinhard, ToneMapping::ACES}) {
+                if (ImGui::Selectable(toneMappingName(mode), scene_.post.toneMapping == mode)) {
+                    instantEdit("Change Tone Mapping", [&] {
+                        scene_.post.toneMapping = mode;
+                        editor_.noteMutation();
+                    });
+                }
+            }
+            ImGui::EndCombo();
+        }
+        tooltip("How HDR lighting is squeezed into display range. ACES is the "
+                "filmic default; None shows raw linear values, clamped.");
+        sliderField("Exposure", scene_.post.exposure, 0.05f, 4.0f, "Edit Exposure",
+                    [&](float value) {
+                        scene_.post.exposure = value;
                         editor_.noteMutation();
                     });
         ImGui::EndDisabled();
@@ -2468,6 +2611,16 @@ private:
                     lastVisibleItems_, stats.culledItems);
         ImGui::Text("Triangles %u   vertices %u   active lights %u (frame lights %zu)",
                     stats.triangles, stats.vertices, stats.activeLights, lastLightCount_);
+        ImGui::Text("HDR %s   tone mapping %s   exposure %.2f",
+                    stats.hdrEnabled ? "on" : "off",
+                    toneMappingName(scene_.post.toneMapping),
+                    static_cast<double>(scene_.post.exposure));
+        if (stats.shadowMapSize > 0)
+            ImGui::Text("Shadow pass: %u draws, %u triangles, map %u x %u",
+                        stats.shadowDrawCalls, stats.shadowTriangles, stats.shadowMapSize,
+                        stats.shadowMapSize);
+        else
+            ImGui::TextDisabled("Shadow pass: none (no shadow-casting directional light)");
         ImGui::Text("Viewport %u x %u", stats.viewportWidth, stats.viewportHeight);
         ImGui::Text("GPU meshes %zu (%s)   GPU textures %zu (%s)", stats.loadedMeshes,
                     formatBytes(stats.meshBytes).c_str(), stats.loadedTextures,
