@@ -163,6 +163,7 @@ Scene Scene::clone() const {
     copy.fogDensity = fogDensity;
     copy.environment = environment;
     copy.post = post;
+    copy.physics = physics;
     copy.nextId_ = nextId_;
     std::unordered_map<std::uint64_t, MeshPtr> clonedMeshes;
     std::unordered_map<std::uint64_t, TexturePtr> clonedTextures;

@@ -4,6 +4,8 @@
 #include "nebula/core/Log.hpp"
 #include "nebula/editor/Editor.hpp"
 #include "nebula/editor/Gizmo.hpp"
+#include "nebula/physics/Physics.hpp"
+#include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/renderer/Frustum.hpp"
 #include "nebula/renderer/RenderMath.hpp"
 #include "nebula/renderer/Texture.hpp"
@@ -17,6 +19,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -1335,6 +1338,306 @@ void importSerializationRoundTrip() {
     CHECK(prismPrim->material.doubleSided);
 }
 
+// --- M7 physics -------------------------------------------------------------
+// Numerical oracles cross-checked against Perihelion's verified JS physics
+// (leapfrog KDK, dt = 0.002, softening^2 = 0.0004, G = 1): circular drift
+// -1.4e-9 and figure-eight -1.4e-7 over t = 40, figure-eight return error
+// 0.0069 after one period, momentum at round-off. Bounds below are loose
+// enough for platform variation, tight enough to catch a wrong sign, a
+// stale acceleration or a half-step bug.
+
+namespace {
+
+physics::PhysicsWorld orbitWorld(physics::Integrator integrator) {
+    physics::PhysicsWorld world;
+    world.settings.gravity = {0.0, 0.0, 0.0};
+    world.settings.nBodyGravity = true;
+    world.settings.gravitationalConstant = 1.0;
+    world.settings.softeningSquared = 0.0004;
+    world.settings.integrator = integrator;
+    return world;
+}
+
+physics::BodyId addOrbiter(physics::PhysicsWorld& world, double mass, physics::Vec3 position,
+                           physics::Vec3 velocity) {
+    physics::PhysicsComponent component;
+    component.mass = mass;
+    component.collide = false;
+    component.allowSleep = false;
+    component.initialVelocity = velocity;
+    return world.addBody(component, position);
+}
+
+} // namespace
+
+void physicsCircularOrbit() {
+    const auto run = [](physics::Integrator integrator) {
+        physics::PhysicsWorld world = orbitWorld(integrator);
+        addOrbiter(world, 1.0, {0.0, 0.0, 0.0}, {0.0, -0.001, 0.0});
+        addOrbiter(world, 0.001, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+        const physics::Diagnostics before = world.diagnostics();
+        for (int i = 0; i < 20000; ++i) world.step(0.002); // t = 40
+        const physics::Diagnostics after = world.diagnostics();
+        return std::pair{(after.totalEnergy - before.totalEnergy) /
+                             std::abs(before.totalEnergy),
+                         glm::length(after.momentum - before.momentum)};
+    };
+    const auto [leapfrogDrift, leapfrogMomentum] =
+        run(physics::Integrator::LeapfrogKdk);
+    CHECK(std::abs(leapfrogDrift) < 1e-7);       // measured ~5e-9
+    CHECK(leapfrogMomentum < 1e-12);             // round-off
+    const auto [eulerDrift, eulerMomentum] =
+        run(physics::Integrator::SemiImplicitEuler);
+    CHECK(std::abs(eulerDrift) > std::abs(leapfrogDrift) * 10.0); // measured ~1000x
+    CHECK(eulerMomentum < 1e-12); // pairwise forces conserve p either way
+}
+
+void physicsFigureEight() {
+    physics::PhysicsWorld world = orbitWorld(physics::Integrator::LeapfrogKdk);
+    const physics::Vec3 p{0.97000436, -0.24308753, 0.0};
+    const physics::Vec3 v3{-0.93240737, -0.86473146, 0.0};
+    addOrbiter(world, 1.0, p, -v3 * 0.5);
+    addOrbiter(world, 1.0, -p, -v3 * 0.5);
+    addOrbiter(world, 1.0, {0.0, 0.0, 0.0}, v3);
+    const physics::Diagnostics before = world.diagnostics();
+    const int periodSteps = static_cast<int>(std::round(6.32591398 / 0.002));
+    for (int i = 0; i < periodSteps; ++i) world.step(0.002);
+    const physics::Vec3 starts[] = {p, -p, {0.0, 0.0, 0.0}};
+    double maxReturnError = 0.0;
+    for (std::size_t i = 0; i < 3; ++i)
+        maxReturnError =
+            std::max(maxReturnError, glm::length(world.bodies()[i].position - starts[i]));
+    CHECK(maxReturnError < 0.01); // measured 0.0067; JS oracle 0.0069
+    for (int i = periodSteps; i < 20000; ++i) world.step(0.002); // to t = 40
+    const physics::Diagnostics after = world.diagnostics();
+    CHECK(std::abs((after.totalEnergy - before.totalEnergy) /
+                   std::abs(before.totalEnergy)) < 1e-6); // measured -1.4e-7
+    CHECK(glm::length(after.momentum - before.momentum) < 1e-12);
+}
+
+void physicsKeplerPeriod() {
+    // Two-body period vs Kepler: T = 2 pi sqrt(a^3 / (G (m1 + m2))).
+    physics::PhysicsWorld world = orbitWorld(physics::Integrator::LeapfrogKdk);
+    world.settings.softeningSquared = 0.0;
+    addOrbiter(world, 1.0, {0.0, 0.0, 0.0}, {0.0, -0.001, 0.0});
+    const physics::BodyId planet =
+        addOrbiter(world, 0.001, {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+    const double kepler = 2.0 * std::numbers::pi * std::sqrt(1.0 / 1.001);
+    double previousAngle = 0.0;
+    double swept = 0.0;
+    double time = 0.0;
+    while (swept < 2.0 * std::numbers::pi && time < 20.0) {
+        world.step(0.001);
+        time += 0.001;
+        const physics::Vec3 pos = world.find(planet)->position;
+        const double angle = std::atan2(pos.y, pos.x);
+        double delta = angle - previousAngle;
+        if (delta < -std::numbers::pi) delta += 2.0 * std::numbers::pi;
+        if (delta > std::numbers::pi) delta -= 2.0 * std::numbers::pi;
+        swept += delta;
+        previousAngle = angle;
+    }
+    CHECK(std::abs(time - kepler) / kepler < 0.01);
+}
+
+void physicsFreeFallAndRest() {
+    physics::PhysicsWorld world;
+    physics::PhysicsComponent plane;
+    plane.type = physics::BodyType::Static;
+    plane.shape = physics::ShapeType::Plane;
+    plane.friction = 0.8;
+    plane.restitution = 0.2;
+    world.addBody(plane, {0.0, 0.0, 0.0});
+    physics::PhysicsComponent ball;
+    ball.radius = 0.5;
+    ball.restitution = 0.2;
+    ball.friction = 0.8;
+    const physics::BodyId id = world.addBody(ball, {0.0, 2.0, 0.0});
+    // Free fall: after 0.5 s, y = 2 - 0.5 * 9.81 * 0.25 (leapfrog is exact
+    // for constant acceleration up to the half-kick offset).
+    for (int i = 0; i < 60; ++i) world.step(1.0 / 120.0);
+    CHECK(std::abs(world.find(id)->position.y - (2.0 - 0.5 * 9.81 * 0.25)) < 0.02);
+    for (int i = 0; i < 120 * 5; ++i) world.step(1.0 / 120.0);
+    const physics::Body* resting = world.find(id);
+    CHECK(std::abs(resting->position.y - 0.5) < 0.01);
+    CHECK(glm::length(resting->velocity) < 0.01);
+    CHECK(resting->sleeping);
+}
+
+void physicsElasticCollision() {
+    physics::PhysicsWorld world;
+    world.settings.gravity = {0.0, 0.0, 0.0};
+    physics::PhysicsComponent ball;
+    ball.radius = 0.5;
+    ball.restitution = 1.0;
+    ball.friction = 0.0;
+    ball.allowSleep = false;
+    ball.initialVelocity = {2.0, 0.0, 0.0};
+    const physics::BodyId a = world.addBody(ball, {-2.0, 0.0, 0.0});
+    ball.initialVelocity = {-1.0, 0.0, 0.0};
+    const physics::BodyId b = world.addBody(ball, {2.0, 0.0, 0.0});
+    const physics::Diagnostics before = world.diagnostics();
+    for (int i = 0; i < 240; ++i) world.step(1.0 / 120.0);
+    const physics::Diagnostics after = world.diagnostics();
+    // Equal masses, elastic: velocities exchange.
+    CHECK(std::abs(world.find(a)->velocity.x - (-1.0)) < 1e-6);
+    CHECK(std::abs(world.find(b)->velocity.x - 2.0) < 1e-6);
+    CHECK(glm::length(after.momentum - before.momentum) < 1e-12);
+    CHECK(std::abs(after.totalEnergy - before.totalEnergy) < 1e-9);
+}
+
+void physicsRigidBoxTumble() {
+    physics::PhysicsWorld world;
+    physics::PhysicsComponent plane;
+    plane.type = physics::BodyType::Static;
+    plane.shape = physics::ShapeType::Plane;
+    plane.friction = 0.7;
+    plane.restitution = 0.1;
+    world.addBody(plane, {0.0, 0.0, 0.0});
+    physics::PhysicsComponent box;
+    box.shape = physics::ShapeType::Box;
+    box.halfExtents = {0.5, 0.5, 0.5};
+    box.restitution = 0.1;
+    box.friction = 0.7;
+    box.initialAngularVelocity = {1.5, 0.4, 0.2};
+    const physics::BodyId id = world.addBody(
+        box, {0.0, 2.5, 0.0}, glm::angleAxis(0.6, physics::Vec3{0.0, 0.0, 1.0}));
+    for (int i = 0; i < 120 * 6; ++i) world.step(1.0 / 120.0);
+    const physics::Body* resting = world.find(id);
+    CHECK(std::abs(resting->position.y - 0.5) < 0.02); // flat on a face
+    CHECK(glm::length(resting->velocity) < 0.01);
+    CHECK(glm::length(resting->angularVelocity) < 0.01);
+    CHECK(resting->sleeping);
+    // Inertia sanity: solid sphere/box formulas.
+    physics::PhysicsComponent sphere;
+    sphere.mass = 2.0;
+    sphere.radius = 0.5;
+    physics::PhysicsWorld inertiaWorld;
+    const physics::BodyId sphereId = inertiaWorld.addBody(sphere, {0.0, 0.0, 0.0});
+    CHECK(std::abs(inertiaWorld.find(sphereId)->localInertia().x - 0.2) < 1e-12);
+}
+
+void physicsDeterminismAndAdvance() {
+    const auto build = [] {
+        physics::PhysicsWorld world;
+        physics::PhysicsComponent plane;
+        plane.type = physics::BodyType::Static;
+        plane.shape = physics::ShapeType::Plane;
+        world.addBody(plane, {0.0, 0.0, 0.0});
+        for (int i = 0; i < 12; ++i) {
+            physics::PhysicsComponent ball;
+            ball.radius = 0.3;
+            ball.restitution = 0.5;
+            ball.initialVelocity = {0.3 * (i % 3) - 0.3, 0.0, 0.2 * (i % 2)};
+            world.addBody(ball, {-1.5 + 0.65 * (i % 4), 1.0 + 0.7 * (i / 4), 0.0});
+        }
+        return world;
+    };
+    physics::PhysicsWorld first = build();
+    physics::PhysicsWorld second = build();
+    for (int i = 0; i < 600; ++i) first.step(1.0 / 120.0);
+    // Same total time through the accumulator at a different frame rate.
+    second.settings.fixedDt = 1.0 / 120.0;
+    for (int frame = 0; frame < 300; ++frame) second.advance(1.0 / 60.0);
+    CHECK(first.diagnostics().stepCount == second.diagnostics().stepCount);
+    for (std::size_t i = 0; i < first.bodies().size(); ++i) {
+        CHECK(first.bodies()[i].position == second.bodies()[i].position);
+        CHECK(first.bodies()[i].velocity == second.bodies()[i].velocity);
+    }
+    // Pause + single step + catch-up clamp.
+    physics::PhysicsWorld world = build();
+    world.setPaused(true);
+    CHECK(world.advance(1.0) == 0);
+    world.requestSingleStep();
+    CHECK(world.advance(1.0) == 1);
+    world.setPaused(false);
+    CHECK(world.advance(10.0) <= world.settings.maxStepsPerAdvance);
+}
+
+void physicsSceneIsolation() {
+    Scene scene;
+    Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
+    ground.name = "Ground";
+    physics::PhysicsComponent plane;
+    plane.type = physics::BodyType::Static;
+    plane.shape = physics::ShapeType::Plane;
+    ground.physics = plane;
+    Entity& ball = scene.createPrimitive("Sphere", {0.0f, 3.0f, 0.0f});
+    ball.name = "Ball";
+    physics::PhysicsComponent component;
+    component.radius = 0.5;
+    component.restitution = 0.4;
+    ball.physics = component;
+
+    Editor editor;
+    editor.scene = &scene;
+    CHECK(editor.play());
+    CHECK(editor.physicsBodyCount() == 2);
+    for (int i = 0; i < 240; ++i) editor.stepPhysics(1.0 / 120.0);
+    const Entity* runtimeBall = editor.activeScene()->findByName("Ball");
+    CHECK(runtimeBall && runtimeBall->transform.position.y < 1.0f); // fell + bounced
+    CHECK(editor.physicsDiagnostics().has_value());
+    // Authored scene untouched by two seconds of simulation.
+    CHECK(nearVec(scene.findByName("Ball")->transform.position, {0.0f, 3.0f, 0.0f}));
+    CHECK(editor.stop());
+    CHECK(editor.physicsBodyCount() == 0);
+    CHECK(nearVec(scene.findByName("Ball")->transform.position, {0.0f, 3.0f, 0.0f}));
+    // Undoable physics edits. (Save the id: undo replaces the scene, so
+    // the Entity reference above would dangle.)
+    const EntityId ballId = ball.id;
+    editor.setPhysics(ballId, std::nullopt);
+    CHECK(!scene.find(ballId)->physics.has_value());
+    CHECK(editor.undo());
+    CHECK(scene.find(ballId)->physics.has_value());
+}
+
+void physicsSerialization() {
+    Scene scene;
+    scene.physics.gravity = {0.0, 0.0, 0.0};
+    scene.physics.nBodyGravity = true;
+    scene.physics.gravitationalConstant = 2.5;
+    scene.physics.softeningSquared = 0.001;
+    scene.physics.integrator = physics::Integrator::SemiImplicitEuler;
+    Entity& ball = scene.createPrimitive("Sphere", {1.0f, 2.0f, 0.0f});
+    ball.name = "Ball";
+    physics::PhysicsComponent component;
+    component.mass = 3.5;
+    component.radius = 0.25;
+    component.restitution = 0.75;
+    component.friction = 0.3;
+    component.gravityScale = 0.5;
+    component.initialVelocity = {1.0, 2.0, -3.0};
+    component.initialAngularVelocity = {0.1, 0.2, 0.3};
+    component.collide = false;
+    ball.physics = component;
+    Entity& crate = scene.createPrimitive("Cube", {0.0f, 0.5f, 0.0f});
+    crate.name = "Crate";
+    physics::PhysicsComponent box;
+    box.shape = physics::ShapeType::Box;
+    box.type = physics::BodyType::Kinematic;
+    box.halfExtents = {0.4, 0.6, 0.8};
+    crate.physics = box;
+
+    Scene loaded = deserializeScene(serializeScene(scene));
+    CHECK(loaded.physics.nBodyGravity);
+    CHECK(std::abs(loaded.physics.gravitationalConstant - 2.5) < 1e-9);
+    CHECK(loaded.physics.integrator == physics::Integrator::SemiImplicitEuler);
+    const Entity* loadedBall = loaded.findByName("Ball");
+    CHECK(loadedBall && loadedBall->physics.has_value());
+    if (loadedBall && loadedBall->physics) {
+        CHECK(std::abs(loadedBall->physics->mass - 3.5) < 1e-9);
+        CHECK(std::abs(loadedBall->physics->initialVelocity.z - (-3.0)) < 1e-9);
+        CHECK(!loadedBall->physics->collide);
+    }
+    const Entity* loadedCrate = loaded.findByName("Crate");
+    CHECK(loadedCrate && loadedCrate->physics.has_value());
+    if (loadedCrate && loadedCrate->physics) {
+        CHECK(loadedCrate->physics->type == physics::BodyType::Kinematic);
+        CHECK(std::abs(loadedCrate->physics->halfExtents.y - 0.6) < 1e-6);
+    }
+}
+
+
 } // namespace
 
 int main() {
@@ -1365,6 +1668,15 @@ int main() {
     importMatrixNode();
     importErrorsAndWarnings();
     importSerializationRoundTrip();
+    physicsCircularOrbit();
+    physicsFigureEight();
+    physicsKeplerPeriod();
+    physicsFreeFallAndRest();
+    physicsElasticCollision();
+    physicsRigidBoxTumble();
+    physicsDeterminismAndAdvance();
+    physicsSceneIsolation();
+    physicsSerialization();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

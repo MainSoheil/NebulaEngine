@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nebula/physics/Physics.hpp"
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/FrameData.hpp"
 #include "nebula/renderer/Light.hpp"
@@ -30,6 +31,10 @@ struct Entity {
     MeshPtr mesh;                        // null = draws nothing (group, light, ...)
     Material material;
     std::optional<Light> light;
+    // Authored physics properties (M7). Presence makes the entity a body
+    // when Play builds the runtime physics world; the simulation state
+    // itself lives in physics::PhysicsWorld, never here.
+    std::optional<physics::PhysicsComponent> physics;
     bool visible = true;
     bool editorOnly = false; // grid/axes helpers: hidden in play mode
     // glTF import reference, for scene serialization: instead of writing
@@ -56,6 +61,7 @@ public:
     float fogDensity = 0.0f; // 0 = fog off
     EnvironmentSettings environment; // analytic sky + sky-derived ambient
     PostSettings post;               // tone mapping + exposure
+    physics::PhysicsSettings physics; // gravity/integrator for Play mode
 
     Entity& create(std::string entityName, EntityId parent = kNoEntity);
     Entity& createPrimitive(const std::string& primitive, glm::vec3 position = {0.0f, 0.0f, 0.0f});

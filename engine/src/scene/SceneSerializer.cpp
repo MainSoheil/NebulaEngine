@@ -74,6 +74,14 @@ struct Reader {
             fail(std::format("'{}' is not a number", text));
         }
     }
+    double numberDouble() {
+        const std::string text = next();
+        try {
+            return std::stod(text);
+        } catch (const std::exception&) {
+            fail(std::format("'{}' is not a number", text));
+        }
+    }
     glm::vec3 vec3() {
         const float x = number();
         const float y = number();
@@ -110,6 +118,24 @@ const char* alphaModeName(AlphaMode mode) {
     case AlphaMode::Blend: return "blend";
     }
     return "opaque";
+}
+
+const char* bodyTypeName(physics::BodyType type) {
+    switch (type) {
+    case physics::BodyType::Dynamic: return "dynamic";
+    case physics::BodyType::Kinematic: return "kinematic";
+    case physics::BodyType::Static: return "static";
+    }
+    return "dynamic";
+}
+
+const char* shapeTypeName(physics::ShapeType shape) {
+    switch (shape) {
+    case physics::ShapeType::Sphere: return "sphere";
+    case physics::ShapeType::Box: return "box";
+    case physics::ShapeType::Plane: return "plane";
+    }
+    return "sphere";
 }
 
 // Models referenced by a scene file, imported once per distinct path into
@@ -189,6 +215,17 @@ std::string serializeScene(const Scene& scene) {
                        env.groundColor.b, env.skyIntensity, env.ambientIntensity);
     out << std::format("post toneMapping {} exposure {:.4g}\n",
                        toneMappingName(scene.post.toneMapping), scene.post.exposure);
+    // Physics settings (M7), always written like environment/post. Older
+    // builds warn about and skip the unknown statement.
+    const physics::PhysicsSettings& phys = scene.physics;
+    out << std::format("physicsSettings gravity {:.6g} {:.6g} {:.6g} nBody {} G {:.6g} "
+                       "softening {:.6g} integrator {} fixedDt {:.6g}\n",
+                       phys.gravity.x, phys.gravity.y, phys.gravity.z,
+                       phys.nBodyGravity ? 1 : 0, phys.gravitationalConstant,
+                       phys.softeningSquared,
+                       phys.integrator == physics::Integrator::LeapfrogKdk ? "leapfrog"
+                                                                           : "euler",
+                       phys.fixedDt);
     const Camera& camera = scene.camera;
     out << std::format("camera position {:.4g} {:.4g} {:.4g} yaw {:.4g} pitch {:.4g} fov {:.4g} "
                        "near {:.4g} far {:.4g}\n",
@@ -298,6 +335,25 @@ std::string serializeScene(const Scene& scene) {
                                l.castShadow ? 1 : 0, l.shadowMapSize, l.shadowExtent,
                                l.shadowBias, l.shadowNormalBias, l.shadowFilterRadius);
         }
+        // Physics component (M7) goes last on the line, for the same
+        // older-build reason as the shadow keys: everything before it is
+        // kept by a build that stops at the unknown `physics` key.
+        if (entity.physics) {
+            const physics::PhysicsComponent& c = *entity.physics;
+            out << std::format(
+                " physics {} {} mass {:.6g} radius {:.6g} halfExtents {:.6g} {:.6g} {:.6g} "
+                "planeNormal {:.6g} {:.6g} {:.6g} restitution {:.6g} friction {:.6g} "
+                "gravityScale {:.6g} linearDamping {:.6g} angularDamping {:.6g} "
+                "velocity {:.6g} {:.6g} {:.6g} angularVelocity {:.6g} {:.6g} {:.6g} "
+                "collide {} allowSleep {}",
+                bodyTypeName(c.type), shapeTypeName(c.shape), c.mass, c.radius,
+                c.halfExtents.x, c.halfExtents.y, c.halfExtents.z, c.planeNormal.x,
+                c.planeNormal.y, c.planeNormal.z, c.restitution, c.friction,
+                c.gravityScale, c.linearDamping, c.angularDamping, c.initialVelocity.x,
+                c.initialVelocity.y, c.initialVelocity.z, c.initialAngularVelocity.x,
+                c.initialAngularVelocity.y, c.initialAngularVelocity.z,
+                c.collide ? 1 : 0, c.allowSleep ? 1 : 0);
+        }
         out << '\n';
     }
     return out.str();
@@ -366,6 +422,35 @@ Scene deserializeScene(const std::string& text) {
                 else {
                     log::warn("scene line {}: ignoring unknown post key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line
+                }
+            }
+        } else if (keyword == "physicsSettings") {
+            while (!reader.done()) {
+                const std::string key = reader.next();
+                if (key == "gravity") {
+                    const glm::vec3 g = reader.vec3();
+                    scene.physics.gravity = {g.x, g.y, g.z};
+                } else if (key == "nBody")
+                    scene.physics.nBodyGravity = reader.number() != 0.0f;
+                else if (key == "G")
+                    scene.physics.gravitationalConstant = reader.numberDouble();
+                else if (key == "softening")
+                    scene.physics.softeningSquared = reader.numberDouble();
+                else if (key == "integrator") {
+                    const std::string name = reader.next();
+                    if (name == "leapfrog")
+                        scene.physics.integrator = physics::Integrator::LeapfrogKdk;
+                    else if (name == "euler")
+                        scene.physics.integrator = physics::Integrator::SemiImplicitEuler;
+                    else
+                        log::warn("scene line {}: unknown integrator '{}', keeping leapfrog",
+                                  lineNumber, name);
+                } else if (key == "fixedDt")
+                    scene.physics.fixedDt = reader.numberDouble();
+                else {
+                    log::warn("scene line {}: ignoring unknown physicsSettings key '{}'",
+                              lineNumber, key);
+                    break;
                 }
             }
         } else if (keyword == "camera") {
@@ -519,6 +604,47 @@ Scene deserializeScene(const std::string& text) {
                     entity.light->shadowNormalBias = reader.number();
                 else if (key == "shadowFilterRadius" && entity.light)
                     entity.light->shadowFilterRadius = reader.number();
+                else if (key == "physics") {
+                    physics::PhysicsComponent component;
+                    const std::string type = reader.next();
+                    component.type = type == "static"    ? physics::BodyType::Static
+                                     : type == "kinematic" ? physics::BodyType::Kinematic
+                                                           : physics::BodyType::Dynamic;
+                    const std::string shape = reader.next();
+                    component.shape = shape == "box"    ? physics::ShapeType::Box
+                                      : shape == "plane" ? physics::ShapeType::Plane
+                                                         : physics::ShapeType::Sphere;
+                    entity.physics = component;
+                } else if (key == "mass" && entity.physics)
+                    entity.physics->mass = reader.numberDouble();
+                else if (key == "radius" && entity.physics)
+                    entity.physics->radius = reader.numberDouble();
+                else if (key == "halfExtents" && entity.physics) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.physics->halfExtents = {v.x, v.y, v.z};
+                } else if (key == "planeNormal" && entity.physics) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.physics->planeNormal = {v.x, v.y, v.z};
+                } else if (key == "restitution" && entity.physics)
+                    entity.physics->restitution = reader.numberDouble();
+                else if (key == "friction" && entity.physics)
+                    entity.physics->friction = reader.numberDouble();
+                else if (key == "gravityScale" && entity.physics)
+                    entity.physics->gravityScale = reader.numberDouble();
+                else if (key == "linearDamping" && entity.physics)
+                    entity.physics->linearDamping = reader.numberDouble();
+                else if (key == "angularDamping" && entity.physics)
+                    entity.physics->angularDamping = reader.numberDouble();
+                else if (key == "velocity" && entity.physics) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.physics->initialVelocity = {v.x, v.y, v.z};
+                } else if (key == "angularVelocity" && entity.physics) {
+                    const glm::vec3 v = reader.vec3();
+                    entity.physics->initialAngularVelocity = {v.x, v.y, v.z};
+                } else if (key == "collide" && entity.physics)
+                    entity.physics->collide = reader.number() != 0.0f;
+                else if (key == "allowSleep" && entity.physics)
+                    entity.physics->allowSleep = reader.number() != 0.0f;
                 else {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line

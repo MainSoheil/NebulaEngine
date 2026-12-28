@@ -12,6 +12,8 @@ add_library(nebula_engine STATIC
     src/core/Log.cpp
     src/editor/Editor.cpp
     src/editor/Gizmo.cpp
+    src/physics/Physics.cpp
+    src/physics/PhysicsScene.cpp
     src/platform/sdl/VulkanBridge.cpp
     src/platform/sdl/Window.cpp
     src/renderer/Frustum.cpp

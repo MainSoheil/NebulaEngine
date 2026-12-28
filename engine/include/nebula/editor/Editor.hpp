@@ -2,6 +2,7 @@
 
 #include "nebula/assets/ModelImporter.hpp"
 #include "nebula/editor/Gizmo.hpp"
+#include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/scene/Scene.hpp"
 
 #include <glm/vec2.hpp>
@@ -96,6 +97,18 @@ public:
     void setTransform(EntityId id, const Transform& transform);
     void setMaterial(EntityId id, const Material& material);
     void setLight(EntityId id, std::optional<Light> light);
+    // Physics component / scene physics settings (M7). Undoable like the
+    // other inspector setters; refused while playing.
+    void setPhysics(EntityId id, std::optional<physics::PhysicsComponent> component);
+    void setPhysicsSettings(const physics::PhysicsSettings& settings);
+    // Step the runtime physics world by one fixed dt and write transforms
+    // into the runtime scene. Front-ends call this from fixedUpdate while
+    // playing (and once per single-step while paused). No-op in edit mode.
+    void stepPhysics(double dt);
+    [[nodiscard]] std::optional<physics::Diagnostics> physicsDiagnostics() const;
+    [[nodiscard]] std::size_t physicsBodyCount() const {
+        return runtimePhysics_ ? runtimePhysics_->bodyCount() : 0;
+    }
     void setMesh(EntityId id, MeshPtr mesh);
     void setVisible(EntityId id, bool visible);
     void setSelectedPosition(glm::vec3 position);
@@ -168,6 +181,8 @@ private:
     void recordHistory(const std::string& label);
     void pushHistory(std::vector<HistoryEntry>& stack, HistoryEntry entry);
     std::optional<Scene> runtimeScene_;
+    // Built from the runtime snapshot at play(), discarded at stop().
+    std::optional<physics::ScenePhysics> runtimePhysics_;
     bool stepRequested_ = false;
     std::vector<HistoryEntry> undoStack_;
     std::vector<HistoryEntry> redoStack_;

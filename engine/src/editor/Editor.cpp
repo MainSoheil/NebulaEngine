@@ -121,10 +121,12 @@ void Editor::clearHistory() {
 bool Editor::play() {
     if (!scene || runtime != RuntimeState::Editing) return false;
     runtimeScene_ = scene->clone();
+    runtimePhysics_.emplace(*runtimeScene_);
     runtime = RuntimeState::Playing;
     stepRequested_ = false;
-    log::info("Editor: play (runtime snapshot of {} entities; authored scene preserved)",
-              runtimeScene_->size());
+    log::info("Editor: play (runtime snapshot of {} entities, {} physics bodies; "
+              "authored scene preserved)",
+              runtimeScene_->size(), runtimePhysics_->bodyCount());
     return true;
 }
 
@@ -143,6 +145,7 @@ bool Editor::resume() {
 
 bool Editor::stop() {
     if (runtime == RuntimeState::Editing) return false;
+    runtimePhysics_.reset();
     runtimeScene_.reset(); // simulation changes die with the snapshot
     runtime = RuntimeState::Editing;
     stepRequested_ = false;
@@ -157,6 +160,31 @@ Scene* Editor::activeScene() {
 
 const Scene* Editor::activeScene() const {
     return runtimeScene_ ? &*runtimeScene_ : scene;
+}
+
+void Editor::stepPhysics(double dt) {
+    if (!runtimeScene_ || !runtimePhysics_) return;
+    runtimePhysics_->step(*runtimeScene_, dt);
+}
+
+std::optional<physics::Diagnostics> Editor::physicsDiagnostics() const {
+    if (!runtimePhysics_) return std::nullopt;
+    return runtimePhysics_->world().diagnostics();
+}
+
+void Editor::setPhysics(EntityId id,
+                        std::optional<physics::PhysicsComponent> component) {
+    if (!scene || refuseMutation("physics edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(component ? "Edit physics" : "Remove physics");
+    entity->physics = component;
+}
+
+void Editor::setPhysicsSettings(const physics::PhysicsSettings& settings) {
+    if (!scene || refuseMutation("physics settings edit")) return;
+    recordHistory("Edit physics settings");
+    scene->physics = settings;
 }
 
 Entity* Editor::selectedEntity() {
