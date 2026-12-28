@@ -726,7 +726,7 @@ Scene makeGalaxyDemo(std::uint32_t particleCount) {
     particles.emissionRate =
         static_cast<float>(particleCount) / particles.lifetime * 0.98f;
     particles.shape = EmitterShape::Box;
-    particles.boxExtents = {3.6f, 0.10f, 3.6f};
+    particles.boxExtents = {4.2f, 0.10f, 4.2f};
     particles.direction = {0.0f, 0.0f, 1.0f};
     particles.speed = 0.8f;
     particles.speedJitter = 0.5f;
@@ -736,9 +736,9 @@ Scene makeGalaxyDemo(std::uint32_t particleCount) {
     particles.attractorOffset = {0.0f, 0.0f, 0.0f};
     particles.attractorStrength = 24.0f;
     particles.collidePlane = false;
-    particles.startSize = 0.055f;
+    particles.startSize = 0.04f;
     particles.endSize = 0.03f;
-    particles.startColor = {1.35f, 0.95f, 0.62f, 0.50f};
+    particles.startColor = {1.35f, 0.95f, 0.62f, 0.28f};
     particles.endColor = {0.30f, 0.42f, 1.25f, 0.0f};
     particles.worldSpace = false;
     particles.seed = 23;

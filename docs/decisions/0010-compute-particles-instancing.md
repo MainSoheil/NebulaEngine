@@ -84,30 +84,35 @@ mechanism and are destroyed after both frame slots' fences. No
 Linux dev box, so barrier correctness rests on this reasoning plus
 the Windows validation run still owed (see below).
 
-## Measured (lavapipe software Vulkan, Debug build, 1280x800)
+## Measured (lavapipe software Vulkan, 1280x800)
 
 GPU compute time is from timestamp queries around the dispatches;
 frame time includes software rasterization and is not comparable to
-a real GPU.
+a real GPU. Final verification runs, Release build unless noted:
 
 | Demo | Count | Compute ms | Notes |
 |---|---|---|---|
-| Fountain particles | 30,000 | 0.58 | 1 draw |
-| Galaxy particles | 60,000 | 1.05 | 1 draw |
-| Fireworks particles | 60,000 (3 systems) | 0.86 | 3 draws |
-| Instanced crates | 4,096 instances | -- | 1 instanced draw + 1 shadow draw; 320 KiB streamed, 0.019 ms CPU |
-| N-body | 16,384 bodies | (see notes) | 268M interactions/substep, 2 substeps |
+| Fountain particles | 120,000 | 1.43 | 1 draw; scene-file version 1.48 |
+| Galaxy particles | 120,000 | 2.02-2.72 | 1 draw, attractor + local space |
+| Fireworks particles | 120,000 (3 systems) | 1.76 | 3 draws |
+| Instanced crates | 4,096 instances | -- | 1 instanced draw + 1 shadow draw; 320 KiB streamed, 0.013 ms CPU |
+| N-body | 8,192 bodies | 513.7 | 67M interactions/substep, 2 substeps |
+| N-body | 16,384 bodies | 2204.7 | 268M interactions/substep, 2 substeps (Debug build) |
 
-The full 120,000-particle fountain and the streaming before/after
-upload numbers are recorded in the v0.9 release notes from the final
-verification runs.
+Streaming upload, cloth demo (2 dynamic meshes/frame, Debug build):
+the old synchronous staging path measured 0.190 ms mean per mesh
+upload (n=198, submit + fence wait + allocation, queue drained by
+the preceding frame-fence wait on lavapipe; on a real GPU with
+frames in flight the wait also drains prior work). The ring path
+measures 0.003 ms CPU total for both meshes (37 KiB) -- a memcpy,
+with the copy recorded in the frame command buffer.
 
 For scale: the CPU physics N-body (double precision, leapfrog, two
 force evaluations per step) measured 8.39 ms/step at 800 bodies
 (ADR 0008). The GPU kernel does 16,384 bodies -- 400x the pairwise
 work of the 800-body case -- in a single dispatch per substep; even
 on llvmpipe it completes, and on any discrete GPU the tiled kernel is
-memory-bandwidth-bound at a small fraction of a frame. That gap is
+expected to be a small fraction of a frame (unverified here). That gap is
 the motivation for having both paths: CPU for verified physics, GPU
 for visual scale.
 
