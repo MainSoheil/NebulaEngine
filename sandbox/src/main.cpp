@@ -510,7 +510,7 @@ Scene makeClothDemo() {
     flagCloth.definition.columns = 21;
     flagCloth.definition.rows = 13;
     flagCloth.definition.spacing = 0.11;
-    flagCloth.definition.windVelocity = {2.5, 0.3, 3.5};
+    flagCloth.definition.windVelocity = {3.5, 0.3, 1.8};
     flagCloth.definition.windDrag = 1.2;
     for (int row = 0; row < flagCloth.definition.rows; ++row)
         flagCloth.definition.pinnedIndices.push_back(
@@ -525,16 +525,16 @@ Scene makeClothDemo() {
     addBody(scene, "Sphere", "Drape Sphere", {1.9f, 0.85f, 0.0f}, 1.7f,
             {0.35f, 0.55f, 0.90f}, ball);
     Entity& drape = scene.create("Drape Cloth");
-    drape.transform.position = {0.75f, 2.05f, -1.15f};
+    drape.transform.position = {0.58f, 1.95f, -1.32f};
     drape.transform.setEulerDegrees({-90.0f, 0.0f, 0.0f}); // sheet lies in XZ
     drape.material.albedo = {0.95f, 0.80f, 0.35f, 1.0f};
     drape.material.roughness = 0.9f;
     drape.material.doubleSided = true;
     physics::ClothComponent drapeCloth;
-    drapeCloth.definition.columns = 19;
-    drapeCloth.definition.rows = 19;
-    drapeCloth.definition.spacing = 0.13;
-    drapeCloth.definition.friction = 0.7;
+    drapeCloth.definition.columns = 23;
+    drapeCloth.definition.rows = 23;
+    drapeCloth.definition.spacing = 0.12;
+    drapeCloth.definition.friction = 0.95;
     drape.cloth = drapeCloth;
     drape.mesh = physics::makeClothPreviewMesh(drapeCloth);
     return scene;
@@ -544,8 +544,8 @@ Scene makeClothDemo() {
 // (pressure) constraint. Compliance is the stiffness knob.
 Scene makeSoftDemo() {
     Scene scene = makePhysicsBase("Physics: Soft Bodies", true);
-    scene.camera.transform.position = {0.0f, 2.8f, 9.0f};
-    scene.camera.lookAt({0.0f, 1.2f, 0.0f});
+    scene.camera.transform.position = {0.0f, 2.4f, 7.5f};
+    scene.camera.lookAt({0.0f, 1.0f, 0.0f});
     physics::PhysicsComponent crate;
     crate.type = physics::BodyType::Static;
     crate.shape = physics::ShapeType::Box;
