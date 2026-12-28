@@ -44,8 +44,17 @@ with ACES/Reinhard/none tone mapping and exposure, unified across sandbox
 swapchain and editor viewport. MSAA/bloom/SSAO evaluated and deferred
 (ADR 0006). Tutorial part 15.
 
+**M6 – Model importing (0.6).** glTF/GLB loading into MeshData/Material/
+Scene via vendored cgltf (ADR 0007): external/data-URI/embedded buffers
+and images, node hierarchy with TRS + matrix decomposition, multiple
+primitives, packed metallic-roughness unpacking into separate maps,
+normal/occlusion/emissive, alpha modes (Opaque/Mask/Blend) and
+double-sided materials in the renderer, editor placement with undo,
+sandbox `--model`, scene files referencing models by path+node+primitive,
+generated sample model, import warnings instead of crashes. Animation,
+skins, morphs, Draco and KTX2 deferred. Tutorial part 16.
+
 ## Next (dependency order)
-- **M6 – Model importing.** glTF/GLB loading into MeshData/Material/Scene.
 - **M7 – Physics base.** Vulkan-free module: particles, gravity, orbits,
   previous/current state interpolation, tests; sandbox simulation scenes.
 - **M8 – Collisions and rigid bodies.**

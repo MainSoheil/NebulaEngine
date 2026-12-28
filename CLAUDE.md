@@ -7,14 +7,17 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.5: scene/entities, primitives, PBR materials with six
+Current version 0.6: scene/entities, primitives, PBR materials with six
 texture maps (stb_image + procedural, ADR 0004), 3 light types with
 directional shadow mapping, analytic sky + SH environment lighting, HDR
 RGBA16F pipeline with ACES/Reinhard tone mapping + exposure (ADR 0006),
 editor core with edit/play snapshot isolation, Dear ImGui visual editor
 (vendored 1.91.8 docking, ADR 0005, NEBULA_BUILD_EDITOR), serialization,
-stats with GPU timestamps, screenshots. Next: M6 glTF/GLB importing — see
-docs/ROADMAP.md. Tutorial: docs/tutorial/ (15 parts).
+stats with GPU timestamps, glTF/GLB model importing (vendored cgltf
+1.15, ADR 0007; asset layer produces MeshData/Material/Scene, scene
+files reference models by path+node+primitive), screenshots. Next:
+M7 physics base — see docs/ROADMAP.md. Tutorial: docs/tutorial/
+(16 parts).
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.
@@ -25,6 +28,8 @@ docs/ROADMAP.md. Tutorial: docs/tutorial/ (15 parts).
 - Shaders: edit assets/shaders/*.vert|frag; CMake compiles+embeds SPIR-V.
   Keep FrameUniform/PushConstants layouts in sync with GLSL (static_asserts).
   Push constants are at the 128-byte limit; new per-object data needs a UBO.
+- Importer types (cgltf) stay in engine/src/assets; renderer/scene/editor
+  only see MeshData/Material/Entity. Import warnings, never crashes.
 - Descriptors: set 0 = per-frame uniform + shadow map + HDR target,
   set 1 = per-material six maps.
   Colour maps sRGB, data maps linear — decided by role, never by file type.

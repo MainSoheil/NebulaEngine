@@ -1,9 +1,10 @@
-# Architecture (as of version 0.5)
+# Architecture (as of version 0.6)
 
 ## Modules and dependencies
 
 ```
 editor (nebula_editor, ImGui panels) ──> EditorUi ──> renderer (offscreen viewport)
+assets (ModelImporter: glTF/GLB ──> MeshData/Material/Entity; cgltf private)
 sandbox ──> core (Application, Experiment, FixedTimestep, Log)
               ├──> platform (Window, Input)           SDL3 lives here
               ├──> scene (Scene, Entity, Camera, Transform, serializer)
@@ -18,6 +19,11 @@ scene ──buildFrame()──> FrameData ──> renderer        plain data, no
   draw items (mesh + model matrix + material), lights, camera, fog. GLM types only.
 - `FixedTimestep`, scene, editor logic, frustum culling and serialization are
   pure logic and unit-tested without a GPU.
+- Model importing (M6, ADR 0007) lives in the asset layer
+  (`nebula/assets/ModelImporter.hpp`): vendored cgltf parses, Nebula code
+  converts to MeshData/Material/Entity. The renderer never depends on the
+  importer; scene files reference imported models by path+node+primitive
+  and re-import on load, applying saved material overrides.
 - Physics does not exist yet; it will plug into `fixedUpdate` and stay
   renderer-free.
 - The visual editor (`editor/`, M4) is a separate executable behind
@@ -65,7 +71,7 @@ Physics will plug into step 3 and must not include renderer headers.
 | Material descriptor set 1 | six combined image samplers per material | cached by texture id+version, pool of 512 |
 | GPU texture cache | image/memory/view per TextureData id+version, mip chain | renderer, until shutdown |
 | Sampler | trilinear, Repeat, ≤8× anisotropy (queried) | one shared by all textures |
-| Pipelines (opaque/transparent/wireframe/line) | fixed GPU state + shaders | rebuilt if swapchain format changes |
+| Pipelines (opaque/double-sided/transparent/wireframe/line) | fixed GPU state + shaders | rebuilt if swapchain format changes |
 | GPU mesh cache | vertex/index buffers per MeshData id+version | renderer, until shutdown |
 | Offscreen viewport image/view/depth | tone-mapped scene image sampled by ImGui | renderer, rebuilt on panel resize |
 | HDR scene target | RGBA16F (queried, LDR fallback) scene colour before tone mapping | one per frame slot, rebuilt on resize |

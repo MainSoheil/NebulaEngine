@@ -1,7 +1,7 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.5** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.6** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
@@ -12,7 +12,9 @@ transparency, frustum culling, a Dear ImGui visual editor
 (offscreen viewport, hierarchy, inspector, asset browser, console,
 profiler, visual gizmos, undo/redo) on top of a tested editor core with
 picking and real edit/play scene isolation, text scene files, render
-statistics with GPU timestamp timing, and screenshots.
+statistics with GPU timestamp timing, glTF/GLB model importing
+(vendored cgltf, ADR 0007; hierarchy, packed-ORM unpacking, alpha
+modes, double-sided materials), and screenshots.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -63,21 +65,26 @@ grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
 
 CLI: `--frames N` smoke run (exit 0 = no validation errors),
 `--screenshot out.ppm`, `--scene file.nebula`, `--exposure X`,
-`--tonemap aces|reinhard|none`.
+`--tonemap aces|reinhard|none`, `--model file.gltf|file.glb` (import
+into the demo scene; try `assets/models/nebula-sample.gltf`).
+In the editor, models in the Assets panel can be placed into the scene
+(undoable); see [docs/tutorial/16-model-importing.md](docs/tutorial/16-model-importing.md).
 
 ## Layout
 
 ```
 engine/include/nebula/   public API (no SDL or Vulkan headers)
-engine/src/              core, platform/sdl, renderer/vulkan, scene, editor
+engine/src/              core, platform/sdl, renderer/vulkan, scene, editor, assets
 sandbox/                 demo scene + keyboard/mouse editor front-end
 editor/                  Dear ImGui visual editor (nebula_editor)
 examples/minimal/        copy-me starter project
 assets/shaders/          GLSL sources
+assets/models/           sample glTF model (generated, see tools/)
 tests/                   GPU-free unit tests
-docs/tutorial/           14-part tutorial & developer guide
+docs/tutorial/           16-part tutorial & developer guide
 third_party/stb/         vendored stb_image (public domain)
 third_party/imgui/       vendored Dear ImGui 1.91.8 docking (MIT)
+third_party/cgltf/       vendored cgltf 1.15 (MIT)
 ```
 
 ## Documentation

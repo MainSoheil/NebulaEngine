@@ -1,7 +1,7 @@
 # Nebula Tutorial & Developer Guide
 
 Read in order; each part builds on the previous one and only describes
-features that exist in the current code (version 0.5).
+features that exist in the current code (version 0.6).
 
 1. [Introduction](01-introduction.md) — what Nebula is and how a frame flows.
 2. [Installation & setup](02-setup.md) — Windows/MinGW and Linux builds.
@@ -18,3 +18,4 @@ features that exist in the current code (version 0.5).
 13. [Textures & descriptors](13-textures.md) — maps, colour space, uploads, descriptor sets.
 14. [The visual editor](14-visual-editor.md) — ImGui panels, offscreen viewport, gizmos, undo.
 15. [Shadows, environment & HDR](15-shadows-environment-hdr.md) — shadow mapping, analytic sky/SH lighting, tone mapping.
+16. [Model importing](16-model-importing.md) — glTF/GLB, ORM unpacking, alpha modes, scene references.
