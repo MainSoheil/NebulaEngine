@@ -1638,6 +1638,392 @@ void physicsSerialization() {
 }
 
 
+
+// --- M8 simulation depth ---------------------------------------------------
+// Bounds below are measured values (Linux, -O2 probe harness) loosened
+// for platform variation, not aspirations: pendulum period rel. error
+// 6e-5, chain constraint error 4.7e-4 m, hinge limit overshoot 1.1e-3
+// rad, stack top drift 2 mm / late jitter 0.009 m/s, CCD stops a
+// 120 m/s sphere at the surface, cloth hang stretch 2.2e-4, soft-body
+// volume ratio within [0.9998, 1.0] through impact.
+
+namespace {
+
+physics::BodyId addTestSphere(physics::PhysicsWorld& world, physics::Vec3 position,
+                              double radius = 0.1, double mass = 1.0) {
+    physics::PhysicsComponent component;
+    component.radius = radius;
+    component.mass = mass;
+    component.allowSleep = false;
+    component.restitution = 0.0;
+    component.friction = 0.6;
+    return world.addBody(component, position);
+}
+
+void addTestPlane(physics::PhysicsWorld& world) {
+    physics::PhysicsComponent plane;
+    plane.type = physics::BodyType::Static;
+    plane.shape = physics::ShapeType::Plane;
+    plane.friction = 0.8;
+    plane.restitution = 0.0;
+    world.addBody(plane, {0.0, 0.0, 0.0});
+}
+
+physics::BodyId addTestBox(physics::PhysicsWorld& world, physics::Vec3 position,
+                           physics::Vec3 halfExtents, bool dynamic = true) {
+    physics::PhysicsComponent component;
+    component.shape = physics::ShapeType::Box;
+    component.halfExtents = halfExtents;
+    component.type = dynamic ? physics::BodyType::Dynamic : physics::BodyType::Static;
+    component.friction = 0.8;
+    component.restitution = 0.0;
+    component.allowSleep = false;
+    return world.addBody(component, position);
+}
+
+} // namespace
+
+void physicsPendulumPeriod() {
+    // Distance-joint rod pendulum, L = 1 m, amplitude 0.1 rad. Theory
+    // includes the finite-amplitude correction (1 + theta^2/16).
+    physics::PhysicsWorld world;
+    const double length = 1.0;
+    const double theta = 0.1;
+    const physics::BodyId bob = addTestSphere(
+        world, {length * std::sin(theta), -length * std::cos(theta), 0.0});
+    const physics::JointId joint = world.addDistanceJoint(
+        physics::kNoBody, bob, {0.0, 0.0, 0.0}, world.find(bob)->position, length);
+    CHECK(joint != physics::kNoJoint);
+    double previousX = world.find(bob)->position.x;
+    double time = 0.0;
+    double lastCrossing = -1.0;
+    double period = 0.0;
+    double maxError = 0.0;
+    for (int i = 0; i < 240 * 10; ++i) {
+        world.step(1.0 / 240.0);
+        time += 1.0 / 240.0;
+        const double x = world.find(bob)->position.x;
+        maxError = std::max(maxError, world.findJoint(joint)->constraintError);
+        if (previousX < 0.0 && x >= 0.0) { // interpolated zero crossing
+            const double crossing = time - (1.0 / 240.0) * x / (x - previousX);
+            if (lastCrossing > 0.0) period = crossing - lastCrossing;
+            lastCrossing = crossing;
+        }
+        previousX = x;
+    }
+    const double theory =
+        2.0 * std::numbers::pi * std::sqrt(length / 9.81) * (1.0 + theta * theta / 16.0);
+    CHECK(period > 0.0);
+    CHECK(std::abs(period - theory) / theory < 0.002); // measured 6e-5
+    CHECK(maxError < 0.001);                           // measured 1.7e-5 m
+}
+
+void physicsJointConstraints() {
+    // Loaded distance chain: three 2 kg bobs on rods from a fixed point.
+    {
+        physics::PhysicsWorld world;
+        physics::BodyId previous = physics::kNoBody;
+        physics::Vec3 previousPosition{0.0, 3.0, 0.0};
+        std::vector<physics::JointId> joints;
+        for (int i = 0; i < 3; ++i) {
+            const physics::Vec3 position{0.3 * (i + 1), 3.0 - 0.95 * (i + 1), 0.0};
+            const physics::BodyId bob = addTestSphere(world, position, 0.1, 2.0);
+            joints.push_back(
+                world.addDistanceJoint(previous, bob, previousPosition, position));
+            previous = bob;
+            previousPosition = position;
+        }
+        double maxError = 0.0;
+        for (int i = 0; i < 120 * 5; ++i) {
+            world.step(1.0 / 120.0);
+            for (const physics::JointId joint : joints)
+                maxError = std::max(maxError, world.findJoint(joint)->constraintError);
+        }
+        CHECK(maxError < 0.002); // measured 4.7e-4 m
+        CHECK(world.diagnostics().jointCount == 3);
+        CHECK(world.diagnostics().maxConstraintError < 0.002);
+        CHECK(world.diagnostics().solverIterationsUsed ==
+              world.settings.jointIterations);
+    }
+    // Ball-socket dumbbell in zero gravity: separation preserved.
+    {
+        physics::PhysicsWorld world;
+        world.settings.gravity = {0.0, 0.0, 0.0};
+        const physics::BodyId a = addTestSphere(world, {-0.5, 0.0, 0.0});
+        const physics::BodyId b = addTestSphere(world, {0.5, 0.0, 0.0});
+        world.find(a)->velocity = {0.0, 1.0, 0.0};
+        world.find(b)->velocity = {0.0, -1.0, 0.0};
+        const physics::JointId joint =
+            world.addBallSocketJoint(a, b, {0.0, 0.0, 0.0});
+        double maxError = 0.0;
+        for (int i = 0; i < 120 * 4; ++i) {
+            world.step(1.0 / 120.0);
+            maxError = std::max(maxError, world.findJoint(joint)->constraintError);
+        }
+        CHECK(maxError < 0.01); // measured 3.3e-3 m at 2 rad/s spin
+        CHECK(std::abs(glm::length(world.find(b)->position -
+                                   world.find(a)->position) -
+                       1.0) < 0.01);
+    }
+    // Hinge with angle limits: arm falls and rests on the -0.6 rad stop.
+    {
+        physics::PhysicsWorld world;
+        const physics::BodyId arm =
+            addTestBox(world, {0.5, 0.0, 0.0}, {0.5, 0.05, 0.05});
+        const physics::JointId joint = world.addHingeJoint(
+            physics::kNoBody, arm, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, -0.6, 0.6);
+        double minAngle = 1e9;
+        double maxAngle = -1e9;
+        for (int i = 0; i < 120 * 4; ++i) {
+            world.step(1.0 / 120.0);
+            const double angle = world.findJoint(joint)->angle;
+            minAngle = std::min(minAngle, angle);
+            maxAngle = std::max(maxAngle, angle);
+        }
+        CHECK(minAngle > -0.61); // measured overshoot 1.1e-3 rad
+        CHECK(maxAngle < 0.01);
+        CHECK(std::abs(world.findJoint(joint)->angle - (-0.6)) < 0.01);
+    }
+    // Prismatic slider: off-axis velocity is removed, limit stops travel.
+    {
+        physics::PhysicsWorld world;
+        world.settings.gravity = {0.0, 0.0, 0.0};
+        const physics::BodyId slider =
+            addTestBox(world, {0.0, 0.0, 0.0}, {0.2, 0.2, 0.2});
+        world.find(slider)->velocity = {1.0, 0.5, 0.0};
+        const physics::JointId joint = world.addPrismaticJoint(
+            physics::kNoBody, slider, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, -0.5, 0.5);
+        double maxTranslation = -1e9;
+        double maxY = 0.0;
+        for (int i = 0; i < 240; ++i) {
+            world.step(1.0 / 120.0);
+            maxTranslation =
+                std::max(maxTranslation, world.findJoint(joint)->translation);
+            maxY = std::max(maxY, std::abs(world.find(slider)->position.y));
+        }
+        CHECK(maxTranslation < 0.51); // measured exactly 0.5
+        CHECK(maxY < 0.01);           // measured 8e-4 m
+        CHECK(std::abs(world.findJoint(joint)->translation - 0.5) < 0.01);
+    }
+    // Spring-damper hang: equilibrium stretch mg/k, and breakable joint.
+    {
+        physics::PhysicsWorld world;
+        const physics::BodyId bob = addTestSphere(world, {0.0, -1.0, 0.0});
+        world.addSpringJoint(physics::kNoBody, bob, {0.0, 0.0, 0.0}, {0.0, -1.0, 0.0},
+                             100.0, 2.0, 1.0);
+        for (int i = 0; i < 120 * 6; ++i) world.step(1.0 / 120.0);
+        CHECK(std::abs(world.find(bob)->position.y - (-(1.0 + 9.81 / 100.0))) <
+              0.005); // measured exact to 1e-5
+    }
+    {
+        physics::PhysicsWorld world;
+        const physics::BodyId bob = addTestSphere(world, {0.0, -1.0, 0.0}, 0.1, 10.0);
+        const physics::JointId joint = world.addDistanceJoint(
+            physics::kNoBody, bob, {0.0, 0.0, 0.0}, {0.0, -1.0, 0.0}, 1.0);
+        world.findJoint(joint)->definition.breakForce = 10.0; // weight is 98 N
+        for (int i = 0; i < 120; ++i) world.step(1.0 / 120.0);
+        CHECK(world.findJoint(joint)->broken);
+        CHECK(world.find(bob)->position.y < -2.0); // fell after breaking
+        CHECK(world.diagnostics().brokenJointCount == 1);
+    }
+}
+
+void physicsStackStability() {
+    // Tower of five 1 m boxes, alternating 2 cm offsets, sleeping
+    // disabled so the solver itself is measured. Warm starting is load-
+    // bearing here: with it off the same tower topples (measured).
+    physics::PhysicsWorld world;
+    addTestPlane(world);
+    std::vector<physics::BodyId> boxes;
+    for (int i = 0; i < 5; ++i)
+        boxes.push_back(addTestBox(world,
+                                   {(i % 2 ? 0.02 : -0.02), 0.5 + i * 1.001, 0.0},
+                                   {0.5, 0.5, 0.5}));
+    const physics::Vec3 topStart = world.find(boxes.back())->position;
+    double maxSpeedLate = 0.0;
+    for (int i = 0; i < 120 * 6; ++i) {
+        world.step(1.0 / 120.0);
+        if (i > 120 * 5)
+            for (const physics::BodyId box : boxes)
+                maxSpeedLate =
+                    std::max(maxSpeedLate, glm::length(world.find(box)->velocity));
+    }
+    const physics::Vec3 top = world.find(boxes.back())->position;
+    CHECK(std::abs(top.x - topStart.x) < 0.05); // measured 0.002 m
+    CHECK(std::abs(top.z) < 0.05);              // measured 0.002 m
+    CHECK(std::abs(top.y - 4.5) < 0.05);        // measured 4.494 (slop)
+    CHECK(maxSpeedLate < 0.05);                 // measured 0.009 m/s jitter
+    // Face-face box manifold: 4 clipped points per interface.
+    physics::PhysicsWorld manifoldWorld;
+    manifoldWorld.settings.gravity = {0.0, 0.0, 0.0};
+    addTestBox(manifoldWorld, {0.0, 0.0, 0.0}, {0.5, 0.5, 0.5}, false);
+    addTestBox(manifoldWorld, {0.02, 0.995, 0.01}, {0.5, 0.5, 0.5});
+    manifoldWorld.step(1.0 / 120.0);
+    CHECK(manifoldWorld.diagnostics().contactCount >= 4);
+}
+
+void physicsCcdNoTunnel() {
+    // 120 m/s at dt = 1/120 is 1 m/step: ten thin-box thicknesses.
+    {
+        physics::PhysicsWorld world;
+        world.settings.gravity = {0.0, 0.0, 0.0};
+        addTestBox(world, {0.0, 0.0, 0.0}, {0.05, 2.0, 2.0}, false);
+        const physics::BodyId sphere = addTestSphere(world, {-2.0, 0.0, 0.0});
+        world.find(sphere)->velocity = {120.0, 0.0, 0.0};
+        double maxX = -1e9;
+        for (int i = 0; i < 120; ++i) {
+            world.step(1.0 / 120.0);
+            maxX = std::max(maxX, world.find(sphere)->position.x);
+        }
+        CHECK(maxX < -0.1); // stopped at the face (measured -0.1495)
+        CHECK(std::abs(world.find(sphere)->velocity.x) < 0.01);
+    }
+    {
+        physics::PhysicsWorld world;
+        addTestPlane(world);
+        const physics::BodyId sphere = addTestSphere(world, {0.0, 2.0, 0.0});
+        world.find(sphere)->velocity = {0.0, -120.0, 0.0};
+        double minY = 1e9;
+        for (int i = 0; i < 120; ++i) {
+            world.step(1.0 / 120.0);
+            minY = std::min(minY, world.find(sphere)->position.y);
+        }
+        CHECK(minY > 0.05); // never below the surface (measured 0.099)
+        CHECK(std::abs(world.find(sphere)->position.y - 0.1) < 0.01);
+    }
+    // Capsule resting on a plane and lying across a box.
+    {
+        physics::PhysicsWorld world;
+        addTestPlane(world);
+        physics::PhysicsComponent capsule;
+        capsule.shape = physics::ShapeType::Capsule;
+        capsule.radius = 0.25;
+        capsule.capsuleHalfHeight = 0.5;
+        capsule.friction = 0.8;
+        capsule.restitution = 0.0;
+        const physics::BodyId id = world.addBody(capsule, {0.0, 1.5, 0.0});
+        for (int i = 0; i < 120 * 4; ++i) world.step(1.0 / 120.0);
+        CHECK(std::abs(world.find(id)->position.y - 0.75) < 0.01);
+        CHECK(world.find(id)->sleeping);
+    }
+}
+
+void physicsCloth() {
+    // Hanging sheet, top row pinned: stretch bound + pin immobility.
+    physics::PhysicsWorld world;
+    physics::ClothDefinition definition;
+    definition.columns = 11;
+    definition.rows = 11;
+    definition.spacing = 0.1;
+    definition.origin = {-0.5, 2.0, 0.0};
+    definition.pinTopRow = true;
+    const physics::ClothId cloth = world.addCloth(definition);
+    const physics::Vec3 pinStart = world.findCloth(cloth)->positions()[0];
+    for (int i = 0; i < 120 * 3; ++i) world.step(1.0 / 120.0);
+    const physics::ClothStats stats = world.findCloth(cloth)->stats();
+    CHECK(stats.maxStretch < 0.01);  // measured 2.2e-4
+    CHECK(stats.meanStretch < 0.01); // measured 3.5e-5
+    CHECK(world.findCloth(cloth)->positions()[0] == pinStart); // exact
+    CHECK(stats.maxSpeed < 0.01);    // settled
+    CHECK(world.diagnostics().cloth.size() == 1);
+    // Mesh data for dynamic rendering: indices/uvs/normals line up.
+    CHECK(world.findCloth(cloth)->indices().size() == 10u * 10u * 6u);
+    CHECK(world.findCloth(cloth)->uvs().size() == 121u);
+    CHECK(world.findCloth(cloth)->normals().size() == 121u);
+    // Wind deflects the hanging sheet downwind.
+    world.findCloth(cloth)->setWind({0.0, 0.0, 5.0});
+    for (int i = 0; i < 120 * 2; ++i) world.step(1.0 / 120.0);
+    double maxZ = 0.0;
+    for (const physics::Vec3& position : world.findCloth(cloth)->positions())
+        maxZ = std::max(maxZ, position.z);
+    CHECK(maxZ > 0.05); // measured 0.198 m
+    CHECK(world.findCloth(cloth)->stats().maxStretch < 0.01);
+
+    // Drape over a static sphere: no particle inside the sphere.
+    physics::PhysicsWorld drapeWorld;
+    addTestPlane(drapeWorld);
+    physics::PhysicsComponent sphere;
+    sphere.type = physics::BodyType::Static;
+    sphere.radius = 0.5;
+    drapeWorld.addBody(sphere, {0.0, 0.5, 0.0});
+    physics::ClothDefinition drape;
+    drape.columns = 15;
+    drape.rows = 15;
+    drape.spacing = 0.1;
+    drape.origin = {-0.7, 1.6, -0.7};
+    drape.down = {0.0, 0.0, 1.0};
+    const physics::ClothId drapeCloth = drapeWorld.addCloth(drape);
+    for (int i = 0; i < 120 * 3; ++i) drapeWorld.step(1.0 / 120.0);
+    double minDistance = 1e9;
+    for (const physics::Vec3& position : drapeWorld.findCloth(drapeCloth)->positions())
+        minDistance = std::min(
+            minDistance, glm::length(position - physics::Vec3{0.0, 0.5, 0.0}));
+    CHECK(minDistance > 0.5); // radius + thickness = 0.51, measured 0.532
+    CHECK(drapeWorld.findCloth(drapeCloth)->stats().maxStretch < 0.1);
+}
+
+void physicsSoftBody() {
+    // Jelly cube dropped 0.7 m onto a plane: volume preservation through
+    // impact, rebound, and settled rest height.
+    physics::PhysicsWorld world;
+    addTestPlane(world);
+    physics::SoftBodyDefinition definition;
+    definition.center = {0.0, 1.2, 0.0};
+    definition.size = {1.0, 1.0, 1.0};
+    definition.resolution = 4;
+    const physics::SoftBodyId soft = world.addSoftBody(definition);
+    double minRatio = 1e9;
+    double maxRatio = 0.0;
+    bool contacted = false;
+    double reboundY = 0.0;
+    for (int i = 0; i < 120 * 6; ++i) {
+        world.step(1.0 / 120.0);
+        const physics::SoftBodyStats stats = world.findSoftBody(soft)->stats();
+        minRatio = std::min(minRatio, stats.volumeRatio);
+        maxRatio = std::max(maxRatio, stats.volumeRatio);
+        if (stats.centroid.y < 0.55) contacted = true;
+        if (contacted) reboundY = std::max(reboundY, stats.centroid.y);
+    }
+    const physics::SoftBodyStats stats = world.findSoftBody(soft)->stats();
+    CHECK(minRatio > 0.95);  // measured 0.9998
+    CHECK(maxRatio < 1.05);  // measured 1.0
+    CHECK(std::abs(stats.volumeRatio - 1.0) < 0.01);
+    CHECK(reboundY > 0.55);  // measured 0.598: it bounces, then settles
+    CHECK(std::abs(stats.centroid.y - 0.52) < 0.05); // half size + thickness
+    CHECK(stats.maxSpeed < 0.01);
+    CHECK(world.diagnostics().softBodies.size() == 1);
+    // Surface mesh data: closed cube triangulation over the lattice.
+    CHECK(world.findSoftBody(soft)->indices().size() == 6u * 3u * 3u * 6u);
+    CHECK(world.findSoftBody(soft)->normals().size() == 64u);
+}
+
+void physicsM8Determinism() {
+    const auto build = [] {
+        physics::PhysicsWorld world;
+        addTestPlane(world);
+        const physics::BodyId bob = addTestSphere(world, {0.5, 2.0, 0.0});
+        world.addDistanceJoint(physics::kNoBody, bob, {0.0, 3.0, 0.0},
+                               {0.5, 2.0, 0.0});
+        physics::ClothDefinition cloth;
+        cloth.pinTopRow = true;
+        cloth.origin = {-0.5, 2.0, 1.0};
+        world.addCloth(cloth);
+        physics::SoftBodyDefinition soft;
+        soft.center = {1.5, 1.0, 0.0};
+        world.addSoftBody(soft);
+        return world;
+    };
+    physics::PhysicsWorld first = build();
+    physics::PhysicsWorld second = build();
+    for (int i = 0; i < 240; ++i) {
+        first.step(1.0 / 120.0);
+        second.step(1.0 / 120.0);
+    }
+    CHECK(first.bodies()[1].position == second.bodies()[1].position);
+    CHECK(first.cloths()[0].positions() == second.cloths()[0].positions());
+    CHECK(first.softBodies()[0].positions() == second.softBodies()[0].positions());
+}
+
 } // namespace
 
 int main() {
@@ -1677,6 +2063,13 @@ int main() {
     physicsDeterminismAndAdvance();
     physicsSceneIsolation();
     physicsSerialization();
+    physicsPendulumPeriod();
+    physicsJointConstraints();
+    physicsStackStability();
+    physicsCcdNoTunnel();
+    physicsCloth();
+    physicsSoftBody();
+    physicsM8Determinism();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }
