@@ -1,7 +1,7 @@
 # Nebula Tutorial & Developer Guide
 
 Read in order; each part builds on the previous one and only describes
-features that exist in the current code (version 0.8).
+features that exist in the current code (version 0.9).
 
 1. [Introduction](01-introduction.md) — what Nebula is and how a frame flows.
 2. [Installation & setup](02-setup.md) — Windows/MinGW and Linux builds.
@@ -21,3 +21,4 @@ features that exist in the current code (version 0.8).
 16. [Model importing](16-model-importing.md) — glTF/GLB, ORM unpacking, alpha modes, scene references.
 17. [Physics & simulation](17-physics.md) — bodies, leapfrog, N-body gravity, contacts, diagnostics, writing experiments.
 18. [Constraints, cloth & soft bodies](18-constraints-cloth-soft.md) — joints, manifolds, CCD, XPBD cloth/soft, dynamic meshes, measured performance.
+19. [Compute, particles, instancing & streaming](19-compute-particles.md) — GPU particles, one-draw instancing, ring-buffer uploads, GPU N-body, synchronization.

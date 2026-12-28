@@ -7,7 +7,7 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.8: scene/entities, primitives, PBR materials with six
+Current version 0.9: scene/entities, primitives, PBR materials with six
 texture maps (stb_image + procedural, ADR 0004), 3 light types with
 directional shadow mapping, analytic sky + SH environment lighting, HDR
 RGBA16F pipeline with ACES/Reinhard tone mapping + exposure (ADR 0006),
@@ -24,9 +24,24 @@ manifolds, capsule, swept CCD, XPBD cloth + pressure soft bodies with
 one-way coupling; JointComponent/ClothComponent/SoftBodyComponent on
 Entity, ScenePhysics builds them after bodies at Play and writes dynamic
 meshes via version bump — renderer retires replaced buffers, never
-waitIdle per frame; soft compliance must stay >= ~1e-6), screenshots.
-Next: M9 compute (GPU particles, instancing, streaming dynamic buffers)
-— see docs/ROADMAP.md. Tutorial: docs/tutorial/ (18 parts).
+waitIdle per frame; soft compliance must stay >= ~1e-6), GPU compute
+(M9, ADR 0010: capability queried at startup — queue compute bit,
+workgroup/storage limits logged, capacities clamp, no compute =
+particles/N-body skipped with a warning, no CPU fallback by design;
+GPU particle systems, 32 B/particle SSBO, budget respawn with atomic
+claim counter, hash RNG deterministic per seed/frame sequence,
+instanced billboards into HDR, depth-test/no-depth-write, unsorted;
+instancing one draw per field, InstanceData 80 B at descriptor set 2,
+per-field culling only; streaming per-frame-slot host-visible ring for
+dynamic-mesh vertices + instance data, prepareUploads after slot fence,
+no per-frame submit/fence stall; stretch GPU N-body, tiled all-pairs
+float32 visual sim sharing the billboard path — NOT the verified
+double-precision physics; GPU timestamps now 4 queries incl. compute
+ms), screenshots.
+Next: M10 — candidates SPH fluids on compute, or a polish/validation
+milestone (Windows validation-layer run owed since M3; point/spot
+shadows, MSAA/bloom/SSAO deferred in ADR 0006) — see docs/ROADMAP.md.
+Tutorial: docs/tutorial/ (19 parts).
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.
@@ -36,13 +51,21 @@ Next: M9 compute (GPU particles, instancing, streaming dynamic buffers)
   only at the ScenePhysics write-back boundary. Authored physics data lives
   in PhysicsComponent; simulation state lives in PhysicsWorld. Editor operations land in nebula::Editor
   with a test before any UI binds to them (ADR 0002).
-- Shaders: edit assets/shaders/*.vert|frag; CMake compiles+embeds SPIR-V.
+- Shaders: edit assets/shaders/*.vert|frag|comp; CMake compiles+embeds SPIR-V.
   Keep FrameUniform/PushConstants layouts in sync with GLSL (static_asserts).
   Push constants are at the 128-byte limit; new per-object data needs a UBO.
 - Importer types (cgltf) stay in engine/src/assets; renderer/scene/editor
   only see MeshData/Material/Entity. Import warnings, never crashes.
 - Descriptors: set 0 = per-frame uniform + shadow map + HDR target,
-  set 1 = per-material six maps.
+  set 1 = per-material six maps (or the particle/N-body SSBO in the
+  particle pipeline layout), set 2 = per-instance data (instancing).
+- Compute (M9): query capability, never assume; capacities clamp to
+  queried limits with a log line. Particle/N-body state is GPU-resident
+  and write-only from the CPU (no readback by design). Barrier reasoning
+  for every cross-frame hazard is documented at the top of
+  RendererImpl.hpp — keep it current when touching recordCompute.
+  MeshData::touch() same-count version bump = streaming upload;
+  topology/index changes need the synchronous path.
   Colour maps sRGB, data maps linear — decided by role, never by file type.
 - Edit/play: simulation mutates Editor::activeScene() only; authored scene
   is never touched while playing (snapshot on play, discarded on stop).

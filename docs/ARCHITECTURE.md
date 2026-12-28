@@ -1,4 +1,4 @@
-# Architecture (as of version 0.8)
+# Architecture (as of version 0.9)
 
 ## Modules and dependencies
 
@@ -43,6 +43,33 @@ scene ──buildFrame()──> FrameData ──> renderer        plain data, no
   identity transform, version bump per write-back; the renderer retires
   replaced GPU buffers for one frame instead of `waitIdle`, and the mesh
   keeps one cache id for its whole life).
+- Compute (M9, ADR 0010) stays behind the FrameData contract:
+  `ParticleComponent`/`InstancingComponent`/`NBodyComponent` are
+  authored data on `Entity` (inspector + serialization, undoable
+  setters); `Scene::buildFrame` emits `ParticleDrawItem` /
+  `InstancedDrawItem` / `NBodyDrawItem`; only the Vulkan renderer
+  dispatches. Capability is queried at startup (queue compute bit,
+  workgroup invocation/count limits, storage-buffer range — logged);
+  particle workgroup size is a specialization constant
+  (`min(256, limit)`), capacities clamp to queried limits, and with no
+  compute the systems are skipped with a warning (no CPU fallback, by
+  design). Particle state is one 32 B record per particle in a storage
+  buffer, integrated by `particles.comp`, respawned by budget: the CPU
+  accumulates `emissionRate * dt` with fractional carry and dead
+  particles claim slots via an atomic counter — exact long-term rate,
+  no sorting/free-list/readback. Rendering is one instanced billboard
+  draw per system into the HDR target. Instancing expands a recipe
+  deterministically on the CPU into 80 B `InstanceData` records read
+  from a storage buffer at descriptor set 2 — one scene draw (plus one
+  shadow draw) per field, per-field bounds culling only. Streaming:
+  a per-frame-slot host-visible coherent ring buffer receives
+  dynamic-mesh vertices and instance data by memcpy in
+  `prepareUploads()` (after that slot's fence); vertices are copied to
+  the persistent device-local buffer inside the frame command buffer,
+  instances are read directly from the ring. The GPU N-body stretch
+  (tiled all-pairs, ping-pong buffers, same 32 B layout, shared
+  billboard pipeline) is float32 and visual, deliberately separate
+  from the verified double-precision `PhysicsWorld`.
 - The visual editor (`editor/`, M4) is a separate executable behind
   `NEBULA_BUILD_EDITOR`. Panels include `<imgui.h>` and call
   `nebula::Editor`; the SDL3/Vulkan ImGui backends and the offscreen
@@ -95,7 +122,10 @@ Physics plugs into step 3 (`Editor::stepPhysics`) and includes no renderer heade
 | Shadow map | depth-only image for the first directional castShadow light | renderer, recreated on size change |
 | Sky/tonemap pipelines | fullscreen-triangle passes (analytic sky, tone mapping) | rebuilt if target formats change |
 | Viewport descriptor set | ImGui texture registration for the viewport | EditorUi, recreated with the target |
-| Timestamp query pool | GPU frame timing (2 queries) | one per frame in flight |
+| Timestamp query pool | GPU frame + compute timing (4 queries) | one per frame in flight |
+| Particle/N-body system | state SSBO (32 B/record) + spawn counter + params | renderer, keyed by entity; retired deferred on seed/capacity change or >600 unseen frames |
+| Streaming ring | host-visible coherent buffer (transfer-src + storage) | one per frame slot, pre-sized per frame, cursor reset after slot fence |
+| Instance descriptor set 2 | storage buffer view into the ring | per frame slot, pool reset in prepareUploads |
 
 All are `vk::raii` objects. **Member order is destruction order**, so do not reorder
 members without thinking about it.
@@ -109,8 +139,10 @@ function), the instance extensions this window system needs, and the `VkSurfaceK
 ## How a frame reaches the GPU
 
 `recordScene()` does not execute anything. It writes commands into a command
-buffer in three passes (M5, ADR 0006), identical for the sandbox swapchain
-and the editor viewport: (1) shadow pass — casters drawn depth-only from the
+buffer in passes (M5, ADR 0006; compute section M9, ADR 0010), identical
+for the sandbox swapchain and the editor viewport: (0) compute section —
+streaming copies, particle/N-body dispatches (timestamped; see
+Synchronization); (1) shadow pass — casters drawn depth-only from the
 fitted directional-light camera into the shadow map, then a barrier to
 shader-read; (2) HDR scene pass — analytic sky fullscreen triangle, then
 meshes into the RGBA16F target (negative viewport height: the single
@@ -142,6 +174,18 @@ The CPU and GPU run at the same time, so order must be stated explicitly.
   a `WRITE_AFTER_READ` hazard from synchronization validation.
 - The fence is reset only after a successful acquire, so an early return cannot deadlock.
 - `waitIdle` is used only on swapchain recreation and shutdown.
+- Compute hazards (M9) get explicit barriers, reasoned at the top of
+  `RendererImpl.hpp`: particle buffer previous vertex reads + compute
+  writes -> compute read/write -> vertex reads; spawn counter previous
+  atomic writes -> `vkCmdFillBuffer` zero -> atomic claims; dynamic
+  vertex buffers previous vertex-input reads + transfer writes ->
+  transfer copy -> vertex-input reads; host-written ring/params -> a
+  global host-write barrier before transfer/compute/vertex reads;
+  N-body ping-pong compute -> compute between substeps, final write ->
+  vertex read. Single graphics queue, two frames in flight, descriptor
+  sets 0 frame / 1 material-or-particle-SSBO / 2 instances. No
+  validation layer on the Linux dev box — this reasoning plus the owed
+  Windows validation run is the correctness story until then.
 
 ## Editor frame (M4, HDR path M5)
 
@@ -186,3 +230,7 @@ In effect now:
 - Editor logic (`nebula::Editor`) is UI-free; front-ends bind to it (ADR 0002).
 - ImGui types are confined to `editor/` and `engine/src/editor/ImGuiLayer.cpp`;
   panels never touch Vulkan resources and mutate only through `Editor`.
+- Compute capability is queried, never assumed; GPU particle/N-body
+  state is write-only from the CPU (no readback). `MeshData::touch()`
+  with unchanged vertex/index counts means streaming upload; topology
+  or index-content changes take the synchronous path.

@@ -1,7 +1,7 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.8** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.9** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
@@ -22,7 +22,15 @@ distance/ball-socket/hinge/prismatic/spring joints with limits and
 breakable thresholds, box-box clipping manifolds, capsule shape, swept
 CCD, XPBD cloth with wind/pins and pressure soft bodies rendered as
 dynamic meshes, joint/cloth/soft editor authoring + profiler
-diagnostics), and screenshots.
+diagnostics), GPU compute (M9: compute-shader particle systems —
+120,000-particle fountain/galaxy/fireworks demos, budget respawn,
+attractor/repulsor forces, plane/sphere collision, instanced
+billboards into the HDR target; instanced rendering — 4,096 crates in
+one draw call from a storage buffer; streaming ring-buffer uploads
+replacing synchronous staging for dynamic meshes and instance data;
+and a stretch GPU N-body galaxy, all-pairs shared-memory-tiled compute,
+float32 and visual — deliberately separate from the verified
+double-precision physics; ADR 0010), and screenshots.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -53,7 +61,7 @@ Prerequisites and troubleshooting: [docs/tutorial/02-setup.md](docs/tutorial/02-
 another). Dockable panels: viewport (click select, drag gizmo handles,
 `1/2/3` translate/rotate/scale, Right Mouse look, `WASD`+`Q/E` move, `F`
 focus), hierarchy (drag to reparent), inspector (transform/mesh/material/
-light/physics/joints/cloth/soft body), asset browser, console, profiler
+light/physics/joints/cloth/soft body/particles/instancing/N-body), asset browser, console, profiler
 (incl. physics energy/momentum, joint constraint error and cloth/soft
 diagnostics during Play). Toolbar: save/load, Play/Pause/
 Step/Stop with snapshot isolation, local/world gizmo axes, snapping,
@@ -78,7 +86,15 @@ CLI: `--frames N` smoke run (exit 0 = no validation errors),
 `--tonemap aces|reinhard|none`, `--model file.gltf|file.glb` (import
 into the demo scene; try `assets/models/nebula-sample.gltf`),
 `--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack`
-with `--play` to simulate immediately. Physics:
+with `--play` to simulate immediately,
+`--particles-demo fountain|galaxy|fireworks [--particles-count N]`
+(default capacity 120,000), `--instancing-demo` (4,096 crates, one
+instanced draw), `--nbody-demo [--particles-count N]` (GPU N-body,
+default 16,384 bodies). Scene files:
+`assets/scenes/particles-fountain.nebula`,
+`assets/scenes/instancing-field.nebula`. Compute, particles,
+instancing and streaming: [docs/tutorial/19-compute-particles.md](docs/tutorial/19-compute-particles.md).
+Physics:
 [docs/tutorial/17-physics.md](docs/tutorial/17-physics.md) and
 [docs/tutorial/18-constraints-cloth-soft.md](docs/tutorial/18-constraints-cloth-soft.md).
 Scene files: `assets/scenes/physics-{orbit,pile,chain,cloth,soft}.nebula`.
@@ -97,7 +113,7 @@ examples/physics-orbit/  headless physics experiment (no window/GPU)
 assets/shaders/          GLSL sources
 assets/models/           sample glTF model (generated, see tools/)
 tests/                   GPU-free unit tests
-docs/tutorial/           18-part tutorial & developer guide
+docs/tutorial/           19-part tutorial & developer guide
 third_party/stb/         vendored stb_image (public domain)
 third_party/imgui/       vendored Dear ImGui 1.91.8 docking (MIT)
 third_party/cgltf/       vendored cgltf 1.15 (MIT)

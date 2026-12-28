@@ -76,10 +76,33 @@ diagnostics (constraint error, cloth/soft stats), sandbox demos
 ADR 0009. Deferred by design: joint motors, two-way coupling, tearing,
 fluids, state interpolation.
 
+**M9 – Compute (0.9).** First compute work (ADR 0010), capability
+queried and clamped, graceful disable with no CPU fallback: GPU
+particle systems (32 B/particle storage buffer, budget respawn via
+atomic claim counter, deterministic hash RNG, point/cone/box emitters,
+gravity/drag/attractor/repulsor, plane+sphere collision, instanced
+billboards into HDR; 120,000-particle fountain/galaxy/fireworks
+demos), instanced rendering (recipe component expanded deterministically,
+80 B/instance at descriptor set 2, one scene draw + one shadow draw per
+field; 4,096-crate demo), streaming uploads (per-frame-slot host-visible
+ring; dynamic-mesh vertices copied inside the frame command buffer,
+instance data read directly; measured ~100x less CPU than the old
+synchronous staging path on the cloth demo, lavapipe), stretch GPU
+N-body (shared-memory-tiled all-pairs, ping-pong, float32 visual,
+16,384 bodies default), editor inspector/profiler + serialization for
+all three, GPU compute timestamp in stats. Tutorial 19. Deferred by
+design: true depth-fade soft particles, alpha-particle sorting,
+per-instance compute culling/compaction, particle-particle/scene-mesh
+collision, GPU cloth/soft, Barnes-Hut, GPU readback, async compute queue.
+
 ## Next (dependency order)
-- **M9 – Compute.** GPU particles; instanced rendering for large counts;
-  streaming buffers for dynamic meshes.
-- **M10+** Fluids, post-processing (bloom, SSAO, DOF), MSAA, LOD, audio.
+- **M10 – Fluids or polish (decide).** SPH fluids on the M9 compute
+  foundation (spatial hashing, density/pressure kernels, surface
+  rendering is the hard part), or a polish/validation milestone:
+  Windows validation-layer pass over M3–M9 barriers, point/spot shadows,
+  MSAA/bloom/SSAO (deferred in ADR 0006).
+- **M11+** Post-processing (bloom, SSAO, DOF), MSAA, LOD, audio,
+  GPU cloth/soft (XPBD on compute), per-instance culling.
 
 ## Rules
 One milestone at a time; each lands built, tested, documented and demoed.
