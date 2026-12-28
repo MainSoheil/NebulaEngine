@@ -63,6 +63,13 @@ using TexturePtr = std::shared_ptr<TextureData>;
 // base-colour/emissive maps, Linear for data maps.
 TexturePtr loadTexture(const std::string& path, TextureColorSpace colorSpace);
 
+// Same decode as loadTexture, from an encoded image (PNG/JPEG/...) already
+// in memory: glTF images embedded in a .glb, a bufferView or a data URI.
+// `name` labels the texture (logs/editor); `source` stays empty because
+// there is no file to reload from. Throws std::runtime_error on failure.
+TexturePtr loadTextureFromMemory(const std::string& name, const std::uint8_t* data,
+                                 std::size_t size, TextureColorSpace colorSpace);
+
 // Rebuild a texture from a serialized source string: either a
 // "procedural:..." descriptor or a file path (relative to the working
 // directory). Throws on failure; the scene serializer catches and warns.

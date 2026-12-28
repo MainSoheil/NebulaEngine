@@ -32,6 +32,16 @@ struct Entity {
     std::optional<Light> light;
     bool visible = true;
     bool editorOnly = false; // grid/axes helpers: hidden in play mode
+    // glTF import reference, for scene serialization: instead of writing
+    // imported geometry into the scene file, the serializer records the
+    // model path plus which node/primitive this entity came from and
+    // re-imports the model on load. Empty modelSource = not imported.
+    // modelNode is the glTF node index (-1 = the import root wrapper);
+    // modelPrimitive is the primitive index within that node's mesh
+    // (-1 = the node entity itself, not a primitive child).
+    std::string modelSource;
+    int modelNode = -1;
+    int modelPrimitive = -1;
 };
 
 // Owns every entity and turns them into renderer FrameData. Scene code never

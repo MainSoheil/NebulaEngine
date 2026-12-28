@@ -6,6 +6,7 @@ nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/tonemap.frag" kTonemapFrag
 nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/shadow.vert" kShadowVertSpv)
 
 add_library(nebula_engine STATIC
+    src/assets/ModelImporter.cpp
     src/core/Application.cpp
     src/core/FixedTimestep.cpp
     src/core/Log.cpp
@@ -30,6 +31,7 @@ add_library(nebula::engine ALIAS nebula_engine)
 target_include_directories(nebula_engine
     PUBLIC include
     PRIVATE src "${NEBULA_SHADER_DIR}" "${CMAKE_SOURCE_DIR}/third_party/stb"
+            "${CMAKE_SOURCE_DIR}/third_party/cgltf"
 )
 
 # PRIVATE: code that uses the engine cannot include SDL or Vulkan headers by accident.

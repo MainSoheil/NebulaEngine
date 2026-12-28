@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -140,6 +141,28 @@ void TextureData::validate() const {
         throw std::invalid_argument("texture '" + name + "' exceeds 16384 texels per side");
 }
 
+namespace {
+
+// Shared tail of loadTexture/loadTextureFromMemory: wrap stb's RGBA8 output
+// (already vertically flipped by the caller) in a TextureData.
+TexturePtr finishLoadedTexture(const std::string& name, const std::string& source,
+                               unsigned char* data, int width, int height, int channels,
+                               TextureColorSpace colorSpace) {
+    auto texture = std::make_shared<TextureData>(name);
+    texture->width = static_cast<std::uint32_t>(width);
+    texture->height = static_cast<std::uint32_t>(height);
+    texture->pixels.assign(data, data + static_cast<std::size_t>(width) * height * 4);
+    texture->colorSpace = colorSpace;
+    texture->source = source;
+    stbi_image_free(data);
+    texture->validate();
+    log::info("Texture: loaded '{}' ({}x{}, {} source channels, {})", name, width, height,
+              channels, colorSpace == TextureColorSpace::Srgb ? "sRGB" : "linear");
+    return texture;
+}
+
+} // namespace
+
 TexturePtr loadTexture(const std::string& path, TextureColorSpace colorSpace) {
     // Nebula UVs have v=1 at the top; image files store the top row first.
     // Flipping on load makes file textures appear upright on primitives.
@@ -153,17 +176,30 @@ TexturePtr loadTexture(const std::string& path, TextureColorSpace colorSpace) {
         throw std::runtime_error(std::format("loadTexture('{}') failed: {}", path,
                                              reason ? reason : "unknown error"));
     }
-    auto texture = std::make_shared<TextureData>(path);
-    texture->width = static_cast<std::uint32_t>(width);
-    texture->height = static_cast<std::uint32_t>(height);
-    texture->pixels.assign(data, data + static_cast<std::size_t>(width) * height * 4);
-    texture->colorSpace = colorSpace;
-    texture->source = path;
-    stbi_image_free(data);
-    texture->validate();
-    log::info("Texture: loaded '{}' ({}x{}, {} source channels, {})", path, width, height,
-              channels, colorSpace == TextureColorSpace::Srgb ? "sRGB" : "linear");
-    return texture;
+    return finishLoadedTexture(path, path, data, width, height, channels, colorSpace);
+}
+
+TexturePtr loadTextureFromMemory(const std::string& name, const std::uint8_t* data,
+                                 std::size_t size, TextureColorSpace colorSpace) {
+    if (!data || size == 0 ||
+        size > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::runtime_error(
+            std::format("loadTextureFromMemory('{}') failed: no image data", name));
+    // Same flip as loadTexture: row 0 ends up the BOTTOM of the image, so
+    // Nebula's v=1-at-the-top UVs sample it upright.
+    stbi_set_flip_vertically_on_load(1);
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    unsigned char* pixels = stbi_load_from_memory(
+        data, static_cast<int>(size), &width, &height, &channels, 4);
+    if (!pixels) {
+        const char* reason = stbi_failure_reason();
+        throw std::runtime_error(std::format("loadTextureFromMemory('{}') failed: {}", name,
+                                             reason ? reason : "unknown error"));
+    }
+    // source stays empty: embedded pixels have no file to reload from.
+    return finishLoadedTexture(name, "", pixels, width, height, channels, colorSpace);
 }
 
 TexturePtr makeSolidTexture(std::string name, glm::vec4 color, TextureColorSpace colorSpace) {
