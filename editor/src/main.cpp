@@ -310,9 +310,17 @@ public:
 
         // Build the scene frame after the panels: camera moves, gizmo drags
         // and inspector edits from this frame are visible immediately.
+        // Particle clock (M9): particles preview live in edit mode and
+        // keep simulating in play; paused freezes them (dt = 0).
+        const float particleDt = editor_.isPaused()
+                                     ? 0.0f
+                                     : static_cast<float>(frameSeconds);
+        particleElapsed_ += particleDt;
         FrameData frameData;
         const bool editing = editor_.runtime == RuntimeState::Editing;
-        editor_.activeScene()->buildFrame(frameData, viewportAspect_, editing, editor_.selected);
+        editor_.activeScene()->buildFrame(frameData, viewportAspect_, editing,
+                                          editor_.selected, particleDt,
+                                          static_cast<float>(particleElapsed_));
         frameData.wireframe = editor_.wireframe;
         if (!editor_.showGrid) {
             std::erase_if(frameData.items, [](const DrawItem& item) {
@@ -1662,6 +1670,14 @@ private:
         editEnd(label);
     }
     template <typename Apply>
+    void dragIntField(const char* label, int value, float speed, int min, int max,
+                      const std::string& action, Apply&& apply) {
+        const bool changed = ImGui::DragInt(label, &value, speed, min, max);
+        editBegin(label, action);
+        if (changed) apply(value);
+        editEnd(label);
+    }
+    template <typename Apply>
     void sliderField(const char* label, float value, float min, float max,
                      const std::string& action, Apply&& apply) {
         const bool changed = ImGui::SliderFloat(label, &value, min, max, "%.3f");
@@ -1842,6 +1858,20 @@ private:
             physics::SoftBodyComponent component = *entity->softBody;
             mutate(component);
             editor_.setSoftBody(id, component);
+        };
+        auto applyParticles = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity || !entity->particles) return;
+            ParticleComponent component = *entity->particles;
+            mutate(component);
+            editor_.setParticles(id, component);
+        };
+        auto applyInstancing = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity || !entity->instancing) return;
+            InstancingComponent component = *entity->instancing;
+            mutate(component);
+            editor_.setInstancing(id, component);
         };
         auto applyLight = [&](auto&& mutate) {
             const Entity* entity = scene_.find(id);
@@ -2740,6 +2770,335 @@ private:
             }
         }
 
+        if (ImGui::CollapsingHeader("Particles (GPU)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (display->particles) {
+                const ParticleComponent& pc = *display->particles;
+                ImGui::TextDisabled(
+                    "Compute-simulated; previews live in edit mode. "
+                    "Changing seed or capacity resets the system.");
+                if (const auto error = pc.validationError())
+                    ImGui::TextColored(ImVec4{0.98f, 0.55f, 0.35f, 1.0f},
+                                       "Invalid: %s (renderer clamps)", error->c_str());
+                dragIntField("Max Particles", static_cast<int>(pc.maxParticles), 500.0f,
+                             1, 2000000, "Edit Particle Capacity", [&](int value) {
+                                 applyParticles([&](ParticleComponent& c) {
+                                     c.maxParticles = static_cast<std::uint32_t>(
+                                         std::max(value, 1));
+                                 });
+                             });
+                dragFloatField("Emission Rate (/s)", pc.emissionRate, 100.0f, 0.0f,
+                               1000000.0f, "Edit Particle Rate", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.emissionRate = value;
+                                   });
+                               });
+                tooltip("Steady-state alive ~= rate x lifetime, capped by "
+                        "Max Particles. 0 = initial fill only.");
+                dragFloatField("Lifetime (s)", pc.lifetime, 0.05f, 0.01f, 120.0f,
+                               "Edit Particle Lifetime", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.lifetime = value;
+                                   });
+                               });
+                dragFloatField("Lifetime Jitter", pc.lifetimeJitter, 0.01f, 0.0f, 0.95f,
+                               "Edit Particle Lifetime Jitter", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.lifetimeJitter = value;
+                                   });
+                               });
+                const char* shapes[] = {"Point", "Cone", "Box"};
+                int shapeIndex = static_cast<int>(pc.shape);
+                if (ImGui::Combo("Emitter Shape", &shapeIndex, shapes, 3))
+                    instantEdit("Edit Emitter Shape", [&] {
+                        applyParticles([&](ParticleComponent& c) {
+                            c.shape = static_cast<EmitterShape>(shapeIndex);
+                        });
+                    });
+                if (pc.shape == EmitterShape::Cone)
+                    dragFloatField("Cone Angle (deg)", pc.coneAngleDegrees, 0.5f, 0.0f,
+                                   180.0f, "Edit Cone Angle", [&](float value) {
+                                       applyParticles([&](ParticleComponent& c) {
+                                           c.coneAngleDegrees = value;
+                                       });
+                                   });
+                if (pc.shape == EmitterShape::Box)
+                    dragVec3Field("Box Half Extents (m)", pc.boxExtents, 0.02f,
+                                  "Edit Emitter Box", [&](glm::vec3 value) {
+                                      applyParticles([&](ParticleComponent& c) {
+                                          c.boxExtents = glm::max(value, glm::vec3{0.0f});
+                                      });
+                                  });
+                dragVec3Field("Direction (local)", pc.direction, 0.02f,
+                              "Edit Particle Direction", [&](glm::vec3 value) {
+                                  applyParticles([&](ParticleComponent& c) {
+                                      c.direction = value;
+                                  });
+                              });
+                dragFloatField("Speed (m/s)", pc.speed, 0.05f, 0.0f, 200.0f,
+                               "Edit Particle Speed", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.speed = value;
+                                   });
+                               });
+                dragFloatField("Speed Jitter", pc.speedJitter, 0.01f, 0.0f, 0.95f,
+                               "Edit Particle Speed Jitter", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.speedJitter = value;
+                                   });
+                               });
+                dragVec3Field("Gravity (m/s^2)", pc.gravity, 0.05f,
+                              "Edit Particle Gravity", [&](glm::vec3 value) {
+                                  applyParticles([&](ParticleComponent& c) {
+                                      c.gravity = value;
+                                  });
+                              });
+                dragFloatField("Drag (1/s)", pc.drag, 0.01f, 0.0f, 20.0f,
+                               "Edit Particle Drag", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.drag = value;
+                                   });
+                               });
+                dragVec3Field("Attractor Offset (local)", pc.attractorOffset, 0.05f,
+                              "Edit Attractor Offset", [&](glm::vec3 value) {
+                                  applyParticles([&](ParticleComponent& c) {
+                                      c.attractorOffset = value;
+                                  });
+                              });
+                dragFloatField("Attractor Strength", pc.attractorStrength, 0.2f,
+                               -1000.0f, 1000.0f, "Edit Attractor Strength",
+                               [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.attractorStrength = value;
+                                   });
+                               });
+                tooltip("+ pulls in, - pushes away (softened point force)");
+                dragVec3Field("Repulsor Offset (local)", pc.repulsorOffset, 0.05f,
+                              "Edit Repulsor Offset", [&](glm::vec3 value) {
+                                  applyParticles([&](ParticleComponent& c) {
+                                      c.repulsorOffset = value;
+                                  });
+                              });
+                dragFloatField("Repulsor Strength", pc.repulsorStrength, 0.2f, -1000.0f,
+                               1000.0f, "Edit Repulsor Strength", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.repulsorStrength = value;
+                                   });
+                               });
+                bool collidePlane = pc.collidePlane;
+                if (ImGui::Checkbox("Collide With Floor Plane", &collidePlane))
+                    instantEdit("Toggle Particle Floor", [&] {
+                        applyParticles([&](ParticleComponent& c) {
+                            c.collidePlane = collidePlane;
+                        });
+                    });
+                dragFloatField("Floor Height (m)", pc.planeHeight, 0.02f, -100.0f,
+                               100.0f, "Edit Particle Floor", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.planeHeight = value;
+                                   });
+                               });
+                dragVec3Field("Sphere Offset (local)", pc.sphereOffset, 0.05f,
+                              "Edit Particle Sphere", [&](glm::vec3 value) {
+                                  applyParticles([&](ParticleComponent& c) {
+                                      c.sphereOffset = value;
+                                  });
+                              });
+                dragFloatField("Sphere Radius (0 = off)", pc.sphereRadius, 0.02f, 0.0f,
+                               50.0f, "Edit Particle Sphere Radius", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.sphereRadius = value;
+                                   });
+                               });
+                dragFloatField("Restitution", pc.restitution, 0.01f, 0.0f, 1.0f,
+                               "Edit Particle Restitution", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.restitution = value;
+                                   });
+                               });
+                dragFloatField("Start Size (m)", pc.startSize, 0.002f, 0.001f, 5.0f,
+                               "Edit Particle Start Size", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.startSize = value;
+                                   });
+                               });
+                dragFloatField("End Size (m)", pc.endSize, 0.002f, 0.001f, 5.0f,
+                               "Edit Particle End Size", [&](float value) {
+                                   applyParticles([&](ParticleComponent& c) {
+                                       c.endSize = value;
+                                   });
+                               });
+                color4Field("Start Colour", pc.startColor, "Edit Particle Start Colour",
+                            [&](glm::vec4 value) {
+                                applyParticles([&](ParticleComponent& c) {
+                                    c.startColor = value;
+                                });
+                            });
+                color4Field("End Colour", pc.endColor, "Edit Particle End Colour",
+                            [&](glm::vec4 value) {
+                                applyParticles([&](ParticleComponent& c) {
+                                    c.endColor = value;
+                                });
+                            });
+                const char* blends[] = {"Additive (glow)", "Alpha (smoke)"};
+                int blendIndex = static_cast<int>(pc.blendMode);
+                if (ImGui::Combo("Blend Mode", &blendIndex, blends, 2))
+                    instantEdit("Edit Particle Blend", [&] {
+                        applyParticles([&](ParticleComponent& c) {
+                            c.blendMode = static_cast<ParticleBlendMode>(blendIndex);
+                        });
+                    });
+                bool looping = pc.looping;
+                if (ImGui::Checkbox("Looping (respawn)", &looping))
+                    instantEdit("Toggle Particle Looping", [&] {
+                        applyParticles([&](ParticleComponent& c) { c.looping = looping; });
+                    });
+                ImGui::SameLine();
+                bool worldSpace = pc.worldSpace;
+                if (ImGui::Checkbox("World Space", &worldSpace))
+                    instantEdit("Toggle Particle World Space", [&] {
+                        applyParticles(
+                            [&](ParticleComponent& c) { c.worldSpace = worldSpace; });
+                    });
+                tooltip("World: moving emitter leaves a trail. Local: the "
+                        "cloud follows the entity rigidly.");
+                dragIntField("Seed", static_cast<int>(pc.seed), 1.0f, 0, 1000000,
+                             "Edit Particle Seed", [&](int value) {
+                                 applyParticles([&](ParticleComponent& c) {
+                                     c.seed = static_cast<std::uint32_t>(
+                                         std::max(value, 0));
+                                 });
+                             });
+                if (ImGui::SmallButton("Remove Particles")) {
+                    instantEdit("Remove Particles",
+                                [&] { editor_.setParticles(id, std::nullopt); });
+                    setStatus(std::format("Removed particles from '{}'", display->name));
+                }
+            } else {
+                ImGui::TextDisabled("No particle emitter. The entity transform "
+                                    "is the emitter; simulation runs on the GPU.");
+                if (ImGui::SmallButton("Add Particles (fountain)"))
+                    instantEdit("Add Particles", [&] {
+                        ParticleComponent particles;
+                        particles.shape = EmitterShape::Cone;
+                        editor_.setParticles(id, particles);
+                    });
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Add Particles (burst)"))
+                    instantEdit("Add Particles", [&] {
+                        ParticleComponent particles;
+                        particles.maxParticles = 20000;
+                        particles.emissionRate = 8000.0f;
+                        particles.lifetime = 2.6f;
+                        particles.shape = EmitterShape::Cone;
+                        particles.coneAngleDegrees = 180.0f;
+                        particles.speed = 6.5f;
+                        particles.gravity = {0.0f, -3.2f, 0.0f};
+                        particles.drag = 0.55f;
+                        editor_.setParticles(id, particles);
+                    });
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Instancing", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (display->instancing) {
+                const InstancingComponent& in = *display->instancing;
+                ImGui::TextDisabled("%u instances, one draw call. The entity "
+                                    "mesh/material is drawn per instance.",
+                                    in.instanceCount());
+                if (!display->mesh)
+                    ImGui::TextColored(ImVec4{0.98f, 0.55f, 0.35f, 1.0f},
+                                       "No mesh: assign one above to see the field.");
+                dragIntField("Columns (X)", in.columns, 0.2f, 1, 512,
+                             "Edit Instancing Columns", [&](int value) {
+                                 applyInstancing([&](InstancingComponent& c) {
+                                     c.columns = value;
+                                 });
+                             });
+                dragIntField("Rows (Z)", in.rows, 0.2f, 1, 512,
+                             "Edit Instancing Rows", [&](int value) {
+                                 applyInstancing([&](InstancingComponent& c) {
+                                     c.rows = value;
+                                 });
+                             });
+                dragIntField("Layers (Y)", in.layers, 0.1f, 1, 512,
+                             "Edit Instancing Layers", [&](int value) {
+                                 applyInstancing([&](InstancingComponent& c) {
+                                     c.layers = value;
+                                 });
+                             });
+                dragFloatField("Spacing (m)", in.spacing, 0.02f, 0.01f, 100.0f,
+                               "Edit Instancing Spacing", [&](float value) {
+                                   applyInstancing([&](InstancingComponent& c) {
+                                       c.spacing = value;
+                                   });
+                               });
+                dragFloatField("Jitter (m)", in.jitter, 0.01f, 0.0f, 20.0f,
+                               "Edit Instancing Jitter", [&](float value) {
+                                   applyInstancing([&](InstancingComponent& c) {
+                                       c.jitter = value;
+                                   });
+                               });
+                dragFloatField("Scale Min", in.scaleMin, 0.01f, 0.01f, 20.0f,
+                               "Edit Instancing Scale", [&](float value) {
+                                   applyInstancing([&](InstancingComponent& c) {
+                                       c.scaleMin = value;
+                                       c.scaleMax = std::max(c.scaleMax, value);
+                                   });
+                               });
+                dragFloatField("Scale Max", in.scaleMax, 0.01f, 0.01f, 20.0f,
+                               "Edit Instancing Scale", [&](float value) {
+                                   applyInstancing([&](InstancingComponent& c) {
+                                       c.scaleMax = std::max(value, c.scaleMin);
+                                   });
+                               });
+                dragFloatField("Rotation Jitter (deg)", in.rotationJitterDegrees, 1.0f,
+                               0.0f, 360.0f, "Edit Instancing Rotation",
+                               [&](float value) {
+                                   applyInstancing([&](InstancingComponent& c) {
+                                       c.rotationJitterDegrees = value;
+                                   });
+                               });
+                color4Field("Colour A", in.colorA, "Edit Instancing Colour A",
+                            [&](glm::vec4 value) {
+                                applyInstancing([&](InstancingComponent& c) {
+                                    c.colorA = value;
+                                });
+                            });
+                color4Field("Colour B", in.colorB, "Edit Instancing Colour B",
+                            [&](glm::vec4 value) {
+                                applyInstancing([&](InstancingComponent& c) {
+                                    c.colorB = value;
+                                });
+                            });
+                bool castShadow = in.castShadow;
+                if (ImGui::Checkbox("Cast Shadow", &castShadow))
+                    instantEdit("Toggle Instancing Shadow", [&] {
+                        applyInstancing(
+                            [&](InstancingComponent& c) { c.castShadow = castShadow; });
+                    });
+                dragIntField("Seed##Instancing", static_cast<int>(in.seed), 1.0f, 0,
+                             1000000, "Edit Instancing Seed", [&](int value) {
+                                 applyInstancing([&](InstancingComponent& c) {
+                                     c.seed = static_cast<std::uint32_t>(
+                                         std::max(value, 0));
+                                 });
+                             });
+                if (ImGui::SmallButton("Remove Instancing")) {
+                    instantEdit("Remove Instancing",
+                                [&] { editor_.setInstancing(id, std::nullopt); });
+                    setStatus(std::format("Removed instancing from '{}'", display->name));
+                }
+            } else {
+                ImGui::TextDisabled("No instanced field. With instancing, the "
+                                    "entity mesh is drawn many times in one "
+                                    "draw call instead of once.");
+                if (ImGui::SmallButton("Add Instancing (32x32 field)"))
+                    instantEdit("Add Instancing", [&] {
+                        editor_.setInstancing(id, InstancingComponent{});
+                    });
+            }
+        }
+
         ImGui::EndDisabled();
         ImGui::End();
     }
@@ -3402,6 +3761,22 @@ private:
                         stats.shadowMapSize);
         else
             ImGui::TextDisabled("Shadow pass: none (no shadow-casting directional light)");
+        if (stats.computeSupported) {
+            if (stats.gpuComputeTimeAvailable)
+                ImGui::Text("GPU compute %.3f ms (particle simulation)",
+                            static_cast<double>(stats.gpuComputeMs));
+            ImGui::Text("Particles: %u systems, %u capacity, %u draws",
+                        stats.particleSystems, stats.particleCapacity,
+                        stats.particleDrawCalls);
+        } else {
+            ImGui::TextDisabled("Compute unavailable: GPU particles disabled");
+        }
+        ImGui::Text("Instanced: %u draws, %u instances", stats.instancedDrawCalls,
+                    stats.instancedInstances);
+        ImGui::Text("Streamed uploads: %llu KiB in %u uploads (%.3f ms CPU)",
+                    static_cast<unsigned long long>(stats.streamedBytes / 1024),
+                    stats.dynamicUploads,
+                    static_cast<double>(stats.dynamicUploadCpuMs));
         ImGui::Text("Viewport %u x %u", stats.viewportWidth, stats.viewportHeight);
         ImGui::Text("GPU meshes %zu (%s)   GPU textures %zu (%s)", stats.loadedMeshes,
                     formatBytes(stats.meshBytes).c_str(), stats.loadedTextures,
@@ -3480,6 +3855,7 @@ private:
     Editor editor_;
     FixedTimestep timestep_;
     double simTime_ = 0.0;
+    double particleElapsed_ = 0.0; // M9 particle clock
     MeshPtr axesMesh_;
 
     bool styleApplied_ = false;

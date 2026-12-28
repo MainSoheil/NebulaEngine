@@ -630,6 +630,211 @@ Scene makeStackDemo() {
     return scene;
 }
 
+// --- M9 particle / instancing demo scenes ----------------------------------
+// Authored like the physics demos: ordinary scenes with components.
+// Particles simulate in edit mode too (the renderer owns the GPU state),
+// so no --play is needed; Tab still snapshots like everywhere else.
+
+Scene makeParticleBase(const std::string& name, bool ground) {
+    Scene scene = makePhysicsBase(name, ground);
+    // Dusk palette: additive particles need a darker backdrop than the
+    // midday physics demos to read as glow instead of washing out.
+    scene.environment.zenithColor = {0.008f, 0.015f, 0.05f};
+    scene.environment.horizonColor = {0.10f, 0.13f, 0.22f};
+    scene.environment.groundColor = {0.03f, 0.03f, 0.035f};
+    scene.environment.ambientIntensity = 0.5f;
+    scene.fogColor = {0.08f, 0.10f, 0.16f};
+    scene.fogDensity = ground ? 0.01f : 0.0f;
+    scene.ambientLight = {0.02f, 0.022f, 0.03f};
+    return scene;
+}
+
+// 120k-particle fountain: cone emitter, gravity, floor bounce and a
+// sphere collider the stream splashes around. Capacity is the headline
+// number; emissionRate * lifetime is tuned to keep it nearly full.
+Scene makeFountainDemo(std::uint32_t particleCount) {
+    Scene scene = makeParticleBase("Particles: Fountain", true);
+    scene.camera.transform.position = {0.0f, 3.4f, 11.5f};
+    scene.camera.lookAt({0.0f, 2.3f, 0.0f});
+    Entity& basin = scene.createPrimitive("Cylinder", {0.0f, 0.25f, 0.0f});
+    basin.name = "Basin";
+    basin.transform.scale = {2.6f, 0.5f, 2.6f};
+    basin.material.albedo = {0.30f, 0.32f, 0.38f, 1.0f};
+    basin.material.roughness = 0.6f;
+    Entity& orb = scene.createPrimitive("Sphere", {1.9f, 0.85f, 0.4f});
+    orb.name = "Collider Orb";
+    orb.transform.scale = {1.7f, 1.7f, 1.7f};
+    orb.material.albedo = {0.35f, 0.55f, 0.90f, 1.0f};
+    orb.material.roughness = 0.25f;
+    orb.material.metallic = 0.4f;
+
+    Entity& emitter = scene.create("Fountain Emitter");
+    emitter.transform.position = {0.0f, 0.55f, 0.0f};
+    ParticleComponent particles;
+    particles.maxParticles = particleCount;
+    particles.lifetime = 2.4f;
+    particles.emissionRate =
+        static_cast<float>(particleCount) / particles.lifetime * 0.98f;
+    particles.shape = EmitterShape::Cone;
+    particles.coneAngleDegrees = 13.0f;
+    particles.direction = {0.12f, 1.0f, 0.0f}; // slight lean toward the orb
+    particles.speed = 9.0f;
+    particles.speedJitter = 0.18f;
+    particles.gravity = {0.0f, -9.81f, 0.0f};
+    particles.drag = 0.04f;
+    particles.planeHeight = 0.02f;
+    particles.restitution = 0.42f;
+    particles.bounceFriction = 0.35f;
+    particles.sphereOffset = {1.9f, 0.3f, 0.4f}; // the orb, emitter-local
+    particles.sphereRadius = 0.88f;
+    particles.startSize = 0.05f;
+    particles.endSize = 0.022f;
+    particles.startColor = {2.4f, 1.25f, 0.38f, 0.55f};
+    particles.endColor = {0.85f, 0.22f, 0.08f, 0.0f};
+    particles.seed = 11;
+    emitter.particles = particles;
+    return scene;
+}
+
+// A rotating disc of particles held by a central attractor. The cloud
+// simulates in emitter-local space (worldSpace=false) under a pivot
+// the sandbox rotates, so the whole galaxy turns rigidly while the
+// attractor keeps it bound -- a cheap, honest stand-in for orbital
+// motion until the GPU N-body stretch (see ADR 0010).
+Scene makeGalaxyDemo(std::uint32_t particleCount) {
+    Scene scene = makeParticleBase("Particles: Galaxy", false);
+    scene.camera.transform.position = {0.0f, 7.0f, 11.0f};
+    scene.camera.lookAt({0.0f, 0.0f, 0.0f});
+    Entity& pivot = scene.create("Galaxy Pivot");
+    Entity& core = scene.createPrimitive("Sphere", {0.0f, 0.0f, 0.0f});
+    core.name = "Galactic Core";
+    core.transform.scale = {0.9f, 0.9f, 0.9f};
+    core.material.albedo = {0.10f, 0.08f, 0.05f, 1.0f};
+    core.material.emissive = {1.0f, 0.75f, 0.45f};
+    core.material.emissiveIntensity = 6.0f;
+    (void)scene.setParent(core.id, pivot.id);
+
+    Entity& emitter = scene.create("Galaxy Emitter");
+    ParticleComponent particles;
+    particles.maxParticles = particleCount;
+    particles.lifetime = 5.0f;
+    particles.emissionRate =
+        static_cast<float>(particleCount) / particles.lifetime * 0.98f;
+    particles.shape = EmitterShape::Box;
+    particles.boxExtents = {3.6f, 0.10f, 3.6f};
+    particles.direction = {0.0f, 0.0f, 1.0f};
+    particles.speed = 0.8f;
+    particles.speedJitter = 0.5f;
+    particles.lifetimeJitter = 0.4f;
+    particles.gravity = {0.0f, 0.0f, 0.0f};
+    particles.drag = 0.015f;
+    particles.attractorOffset = {0.0f, 0.0f, 0.0f};
+    particles.attractorStrength = 24.0f;
+    particles.collidePlane = false;
+    particles.startSize = 0.055f;
+    particles.endSize = 0.03f;
+    particles.startColor = {1.35f, 0.95f, 0.62f, 0.50f};
+    particles.endColor = {0.30f, 0.42f, 1.25f, 0.0f};
+    particles.worldSpace = false;
+    particles.seed = 23;
+    emitter.particles = particles;
+    (void)scene.setParent(emitter.id, pivot.id);
+    return scene;
+}
+
+// Three spherical bursts (cone angle 180 = full sphere) with drag, so
+// sparks decelerate and rain down. Alpha-free additive colour, HDR
+// start colours for the tone mapper to roll off.
+Scene makeFireworksDemo(std::uint32_t particleCount) {
+    Scene scene = makeParticleBase("Particles: Fireworks", true);
+    scene.camera.transform.position = {0.0f, 3.6f, 13.0f};
+    scene.camera.lookAt({0.0f, 3.8f, 0.0f});
+    const struct {
+        const char* name;
+        glm::vec3 position;
+        glm::vec4 start;
+        glm::vec4 end;
+        std::uint32_t seed;
+    } bursts[] = {
+        {"Firework Gold", {-3.6f, 4.6f, 0.0f}, {2.6f, 1.5f, 0.35f, 0.8f},
+         {0.9f, 0.25f, 0.05f, 0.0f}, 31},
+        {"Firework Cyan", {0.2f, 5.8f, -1.2f}, {0.4f, 1.8f, 2.4f, 0.8f},
+         {0.10f, 0.30f, 0.9f, 0.0f}, 47},
+        {"Firework Violet", {3.8f, 4.4f, 0.3f}, {1.7f, 0.5f, 2.4f, 0.8f},
+         {0.45f, 0.10f, 0.8f, 0.0f}, 59},
+    };
+    for (const auto& burst : bursts) {
+        Entity& emitter = scene.create(burst.name);
+        emitter.transform.position = burst.position;
+        ParticleComponent particles;
+        particles.maxParticles = particleCount / 3;
+        particles.lifetime = 2.6f;
+        particles.lifetimeJitter = 0.55f;
+        particles.emissionRate =
+            static_cast<float>(particles.maxParticles) / particles.lifetime * 0.98f;
+        particles.shape = EmitterShape::Cone;
+        particles.coneAngleDegrees = 180.0f;
+        particles.direction = {0.0f, 1.0f, 0.0f};
+        particles.speed = 6.5f;
+        particles.speedJitter = 0.35f;
+        particles.gravity = {0.0f, -3.2f, 0.0f};
+        particles.drag = 0.55f;
+        particles.planeHeight = 0.02f;
+        particles.restitution = 0.3f;
+        particles.startSize = 0.06f;
+        particles.endSize = 0.02f;
+        particles.startColor = burst.start;
+        particles.endColor = burst.end;
+        particles.seed = burst.seed;
+        emitter.particles = particles;
+    }
+    return scene;
+}
+
+// 64x64 = 4096 crates in one draw call (plus one shadow draw), each
+// with its own transform and tint from the instance storage buffer.
+// The H key / periodic stats log proves the draw count.
+Scene makeInstancingDemo() {
+    Scene scene = makePhysicsBase("Instancing: Crate Field", true);
+    scene.camera.transform.position = {0.0f, 24.0f, 40.0f};
+    scene.camera.lookAt({0.0f, 0.0f, -8.0f});
+    scene.fogDensity = 0.004f;
+    if (Entity* ground = scene.findByName("Ground")) {
+        ground->transform.scale = {240.0f, 1.0f, 240.0f};
+    }
+    if (Entity* sun = scene.findByName("Sun")) {
+        sun->light->shadowExtent = 52.0f;
+        sun->light->shadowMapSize = 2048;
+    }
+    Entity& field = scene.createPrimitive("Cube", {0.0f, 0.45f, -8.0f});
+    field.name = "Crate Field";
+    field.material.albedo = {1.0f, 1.0f, 1.0f, 1.0f};
+    field.material.roughness = 0.75f;
+    field.material.baseColorMap = makeCheckerTexture(
+        "Crate Checker", 128, 2, {0.92f, 0.88f, 0.82f, 1.0f},
+        {0.55f, 0.50f, 0.45f, 1.0f}, TextureColorSpace::Srgb);
+    InstancingComponent instancing;
+    instancing.columns = 64;
+    instancing.rows = 64;
+    instancing.layers = 1;
+    instancing.spacing = 1.38f;
+    instancing.jitter = 0.20f;
+    instancing.scaleMin = 0.62f;
+    instancing.scaleMax = 1.08f;
+    instancing.rotationJitterDegrees = 180.0f;
+    instancing.colorA = {0.95f, 0.42f, 0.22f, 1.0f};
+    instancing.colorB = {0.20f, 0.45f, 0.95f, 1.0f};
+    instancing.seed = 7;
+    field.instancing = instancing;
+    // A regular (non-instanced) object for scale and shadow comparison.
+    Entity& tower = scene.createPrimitive("Cylinder", {-8.0f, 2.5f, 6.0f});
+    tower.name = "Watch Tower";
+    tower.transform.scale = {1.6f, 5.0f, 1.6f};
+    tower.material.albedo = {0.75f, 0.72f, 0.68f, 1.0f};
+    tower.material.roughness = 0.5f;
+    return scene;
+}
+
 class SandboxExperiment final : public Experiment {
 public:
     Application* app = nullptr;
@@ -667,6 +872,18 @@ public:
 
     void update(const Input& input, double frameSeconds) override {
         const float dt = static_cast<float>(frameSeconds);
+        // Particle clock: real frame time, frozen while the editor is
+        // paused. (The Application-level Space pause stops fixedUpdate
+        // physics; particles are a visual system and keep flowing --
+        // Tab/P in the editor is the pause that freezes them.)
+        lastFrameSeconds_ = editor.isPaused() ? 0.0f : dt;
+        elapsed_ += lastFrameSeconds_;
+        if (Entity* pivot = findByName("Galaxy Pivot")) {
+            const glm::quat turn = glm::angleAxis(
+                lastFrameSeconds_ * 0.16f, glm::vec3{0.0f, 1.0f, 0.0f});
+            pivot->transform.rotation =
+                glm::normalize(turn * pivot->transform.rotation);
+        }
         Camera& camera = editor.activeScene()->camera;
 
         // --- camera -------------------------------------------------------
@@ -731,6 +948,14 @@ public:
                       stats.loadedMeshes, stats.loadedTextures, stats.textureBytes / 1024,
                       stats.shadowDrawCalls, stats.shadowTriangles, stats.shadowMapSize,
                       stats.hdrEnabled ? "on" : "off");
+            log::info("Stats M9: compute {}, GPU frame {:.2f} ms, GPU compute {:.3f} ms, "
+                      "{} particle systems ({} capacity, {} draws), {} instanced draws "
+                      "({} instances), streamed {} KiB in {} uploads ({:.3f} ms CPU)",
+                      stats.computeSupported ? "on" : "off", stats.gpuFrameMs,
+                      stats.gpuComputeMs, stats.particleSystems, stats.particleCapacity,
+                      stats.particleDrawCalls, stats.instancedDrawCalls,
+                      stats.instancedInstances, stats.streamedBytes / 1024,
+                      stats.dynamicUploads, stats.dynamicUploadCpuMs);
         }
 
         // --- selection and gizmos ----------------------------------------
@@ -793,6 +1018,18 @@ public:
             autoPlay = false;
         }
         ++frameCount_;
+        if (app && (frameCount_ == 90 || frameCount_ % 600 == 0)) {
+            const RenderStats stats = app->renderStats();
+            log::info("Frame {} stats: {} draws, {} triangles, GPU {:.2f} ms "
+                      "(compute {:.3f} ms), {} particle systems/{} capacity, "
+                      "{} instanced draws/{} instances, streamed {} KiB/{} uploads "
+                      "({:.3f} ms CPU)",
+                      frameCount_, stats.drawCalls, stats.triangles, stats.gpuFrameMs,
+                      stats.gpuComputeMs, stats.particleSystems, stats.particleCapacity,
+                      stats.instancedDrawCalls, stats.instancedInstances,
+                      stats.streamedBytes / 1024, stats.dynamicUploads,
+                      stats.dynamicUploadCpuMs);
+        }
         if (!screenshotAtStart.empty() && app &&
             (screenshotAfterFrames <= 0 || frameCount_ >= screenshotAfterFrames)) {
             app->requestScreenshot(screenshotAtStart);
@@ -807,7 +1044,8 @@ public:
             if (size.height > 0) aspect = static_cast<float>(size.width) / static_cast<float>(size.height);
         }
         const bool editing = editor.runtime == RuntimeState::Editing;
-        editor.activeScene()->buildFrame(frame, aspect, editing, editor.selected);
+        editor.activeScene()->buildFrame(frame, aspect, editing, editor.selected,
+                                         lastFrameSeconds_, static_cast<float>(elapsed_));
         frame.wireframe = editor.wireframe;
         if (postOverridden) {
             frame.post.toneMapping = toneMapping;
@@ -841,6 +1079,7 @@ public:
         toneMapping = ToneMapping::ACES;
         exposure = 1.0f;
         time_ = 0.0;
+        elapsed_ = 0.0;
     }
 
 private:
@@ -853,6 +1092,8 @@ private:
     }
 
     double time_ = 0.0;
+    double elapsed_ = 0.0;      // particle clock (seconds)
+    float lastFrameSeconds_ = 0.0f;
     int frameCount_ = 0;
     bool wasLooking_ = false;
     bool wasLeftDown_ = false;
@@ -872,6 +1113,9 @@ int main(int argc, char** argv) {
         std::string scenePath;
         std::string modelPath;
         std::string physicsDemo;
+        std::string particlesDemo;
+        bool instancingDemo = false;
+        std::uint32_t particleCount = 120000;
         bool autoPlay = false;
         int screenshotAfter = 0;
         std::string screenshotPath;
@@ -886,12 +1130,19 @@ int main(int argc, char** argv) {
         // --exposure X    override exposure (tone mapping input multiplier)
         // --tonemap M     override tone mapping: aces | reinhard | none
         // --physics-demo D  orbit | figure-eight | fountain | pile | chain | cloth | soft | stack
+        // --particles-demo D  fountain | galaxy | fireworks (GPU compute, M9)
+        // --particles-count N  particle capacity for the demo (default 120000)
+        // --instancing-demo  4096 instanced crates, one draw call (M9)
         // --play          enter play mode immediately (physics runs)
         // --screenshot-after N  capture the screenshot on frame N
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
             if (argument == "--play") {
                 autoPlay = true;
+                continue;
+            }
+            if (argument == "--instancing-demo") {
+                instancingDemo = true;
                 continue;
             }
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
@@ -911,6 +1162,15 @@ int main(int argc, char** argv) {
                      physicsDemo == "fountain" || physicsDemo == "pile" ||
                      physicsDemo == "chain" || physicsDemo == "cloth" ||
                      physicsDemo == "soft" || physicsDemo == "stack";
+            } else if (argument == "--particles-demo") {
+                particlesDemo = value;
+                ok = particlesDemo == "fountain" || particlesDemo == "galaxy" ||
+                     particlesDemo == "fireworks";
+            } else if (argument == "--particles-count") {
+                ok = std::from_chars(value.data(), value.data() + value.size(),
+                                     particleCount)
+                             .ec == std::errc{} &&
+                     particleCount > 0;
             } else if (argument == "--screenshot-after") {
                 ok = std::from_chars(value.data(), value.data() + value.size(),
                                      screenshotAfter)
@@ -932,8 +1192,9 @@ int main(int argc, char** argv) {
                 std::fputs("Usage: nebula_sandbox [--frames N] [--screenshot path.ppm] "
                            "[--scene path.nebula] [--model path.gltf|path.glb] "
                            "[--exposure X] [--tonemap aces|reinhard|none] "
-                           "[--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack] [--play] "
-                           "[--screenshot-after N]\n",
+                           "[--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack] "
+                           "[--particles-demo fountain|galaxy|fireworks] [--particles-count N] "
+                           "[--instancing-demo] [--play] [--screenshot-after N]\n",
                            stderr);
                 return 1;
             }
@@ -962,6 +1223,24 @@ int main(int argc, char** argv) {
                 experiment.editor.scene = &experiment.scene;
                 log::info("Physics demo '{}': {} entities (Tab or --play to simulate)",
                           physicsDemo, experiment.scene.size());
+            }
+            if (!particlesDemo.empty()) {
+                experiment.scene = particlesDemo == "fountain"
+                                       ? makeFountainDemo(particleCount)
+                                   : particlesDemo == "galaxy"
+                                       ? makeGalaxyDemo(particleCount)
+                                       : makeFireworksDemo(particleCount);
+                experiment.editor.scene = &experiment.scene;
+                log::info("Particles demo '{}': {} entities, capacity {} "
+                          "(GPU compute; H for stats)",
+                          particlesDemo, experiment.scene.size(), particleCount);
+            }
+            if (instancingDemo) {
+                experiment.scene = makeInstancingDemo();
+                experiment.editor.scene = &experiment.scene;
+                log::info("Instancing demo: {} entities (4096 crates, 1 instanced "
+                          "draw; H for stats)",
+                          experiment.scene.size());
             }
             if (!scenePath.empty()) {
                 experiment.scene = loadScene(scenePath);

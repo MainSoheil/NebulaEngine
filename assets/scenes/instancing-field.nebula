@@ -1,0 +1,14 @@
+# M9 instancing: 64x64 = 4096 crates in one draw call (+ one shadow draw).
+# Run: nebula_sandbox --scene assets/scenes/instancing-field.nebula
+nebula-scene 1
+scene "Instancing Field"
+clear 0.015 0.02 0.035 1
+ambient 0.03 0.035 0.045
+fog 0.36 0.47 0.66 0.004
+environment sky 1 zenith 0.02 0.07 0.3 horizon 0.36 0.5 0.72 ground 0.14 0.12 0.1 skyIntensity 1 ambientIntensity 0.42
+post toneMapping aces exposure 1
+camera position 0 24 40 yaw 0 pitch -32 fov 60 near 0.1 far 500
+entity "Ground" mesh Plane scale 240 1 240 albedo 0.45 0.48 0.55 1 roughness 0.95
+entity "Crate Field" mesh Cube position 0 0.45 -8 albedo 1 1 1 1 roughness 0.75 instancing 64 64 1 instancingSpacing 1.38 instancingJitter 0.2 instancingScale 0.62 1.08 instancingRotationJitter 180 instancingColorA 0.95 0.42 0.22 1 instancingColorB 0.2 0.45 0.95 1 instancingSeed 7 instancingCastShadow 1
+entity "Watch Tower" mesh Cylinder position -8 2.5 6 scale 1.6 5 1.6 albedo 0.75 0.72 0.68 1 roughness 0.5
+entity "Sun" light directional color 1 0.95 0.85 intensity 3.2 direction 0.45 -1 0.3 castShadow 1 shadowMapSize 2048 shadowExtent 52 shadowBias 0.0005 shadowNormalBias 0.03 shadowFilterRadius 1.5
