@@ -485,9 +485,10 @@ Scene makeChainDemo() {
     return scene;
 }
 
-// A flag in wind (left column pinned) plus a sheet draped over a sphere.
-// Cloth coupling is one-way: particles collide with the sphere/ground,
-// the bodies do not feel the cloth.
+// A flag in wind (left column pinned) plus a sheet draped over a crate
+// (a sphere drape is an unstable equilibrium and slides off -- measured;
+// the flat crate top holds the sheet). Cloth coupling is one-way:
+// particles collide with the crate/ground, bodies do not feel the cloth.
 Scene makeClothDemo() {
     Scene scene = makePhysicsBase("Physics: Cloth", true);
     scene.camera.transform.position = {0.0f, 2.6f, 9.5f};
@@ -518,14 +519,16 @@ Scene makeClothDemo() {
     flag.cloth = flagCloth;
     flag.mesh = physics::makeClothPreviewMesh(flagCloth);
 
-    physics::PhysicsComponent ball;
-    ball.type = physics::BodyType::Static;
-    ball.radius = 0.85;
-    ball.friction = 0.7;
-    addBody(scene, "Sphere", "Drape Sphere", {1.9f, 0.85f, 0.0f}, 1.7f,
-            {0.35f, 0.55f, 0.90f}, ball);
+    physics::PhysicsComponent crate;
+    crate.type = physics::BodyType::Static;
+    crate.shape = physics::ShapeType::Box;
+    crate.halfExtents = {0.85, 0.68, 0.85};
+    crate.friction = 0.9;
+    Entity& crateEntity = addBody(scene, "Cube", "Drape Crate", {1.9f, 0.68f, 0.0f},
+                                  1.0f, {0.35f, 0.55f, 0.90f}, crate);
+    crateEntity.transform.scale = {1.7f, 1.36f, 1.7f};
     Entity& drape = scene.create("Drape Cloth");
-    drape.transform.position = {0.58f, 1.95f, -1.32f};
+    drape.transform.position = {0.58f, 1.61f, -1.32f};
     drape.transform.setEulerDegrees({-90.0f, 0.0f, 0.0f}); // sheet lies in XZ
     drape.material.albedo = {0.95f, 0.80f, 0.35f, 1.0f};
     drape.material.roughness = 0.9f;
@@ -534,7 +537,7 @@ Scene makeClothDemo() {
     drapeCloth.definition.columns = 23;
     drapeCloth.definition.rows = 23;
     drapeCloth.definition.spacing = 0.12;
-    drapeCloth.definition.friction = 0.95;
+    drapeCloth.definition.friction = 0.6;
     drape.cloth = drapeCloth;
     drape.mesh = physics::makeClothPreviewMesh(drapeCloth);
     return scene;
