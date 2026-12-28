@@ -1,11 +1,14 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.4** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.5** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
-lighting, fog, transparency, frustum culling, a Dear ImGui visual editor
+lighting with directional shadow mapping (PCF, configurable quality),
+an analytic sky with spherical-harmonics environment lighting, an HDR
+(RGBA16F) pipeline with ACES/Reinhard tone mapping and exposure, fog,
+transparency, frustum culling, a Dear ImGui visual editor
 (offscreen viewport, hierarchy, inspector, asset browser, console,
 profiler, visual gizmos, undo/redo) on top of a tested editor core with
 picking and real edit/play scene isolation, text scene files, render
@@ -54,10 +57,13 @@ grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
 - **View:** `Tab` play/stop (runtime snapshot), `P` pause/resume, `G` grid,
   `F1` wireframe, `F2` screenshot,
   `H` hierarchy + stats
+- **Post:** `4` cycle tone mapping (ACES/Reinhard/None),
+  `Shift+Left/Right` exposure
 - **Simulation:** `Space` pause, `N` step, `Up/Down` speed, `R` reset, `Esc` quit
 
 CLI: `--frames N` smoke run (exit 0 = no validation errors),
-`--screenshot out.ppm`, `--scene file.nebula`.
+`--screenshot out.ppm`, `--scene file.nebula`, `--exposure X`,
+`--tonemap aces|reinhard|none`.
 
 ## Layout
 

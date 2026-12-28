@@ -35,9 +35,16 @@ GPU timestamp queries and graphs, visual translate/rotate/scale gizmos
 (local/world, snapping), snapshot undo/redo with transactions — all bound
 to the `nebula::Editor` logic layer, gizmo maths unit-tested.
 
+**M5 – Shadows, environment & HDR (0.5).** Directional shadow mapping
+(depth-only pass, PCF, bias/normal bias, configurable map size/extent/
+filter, editor controls, profiler stats; point/spot deferred), analytic
+gradient sky with L0+L1 spherical-harmonics irradiance and specular
+environment reflection, HDR RGBA16F scene target (queried, LDR fallback)
+with ACES/Reinhard/none tone mapping and exposure, unified across sandbox
+swapchain and editor viewport. MSAA/bloom/SSAO evaluated and deferred
+(ADR 0006). Tutorial part 15.
+
 ## Next (dependency order)
-- **M5 – Shadows & environment.** Directional shadow mapping, skybox/
-  environment lighting, HDR render target + tone mapping.
 - **M6 – Model importing.** glTF/GLB loading into MeshData/Material/Scene.
 - **M7 – Physics base.** Vulkan-free module: particles, gravity, orbits,
   previous/current state interpolation, tests; sandbox simulation scenes.

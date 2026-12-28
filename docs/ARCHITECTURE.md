@@ -1,4 +1,4 @@
-# Architecture (as of version 0.4)
+# Architecture (as of version 0.5)
 
 ## Modules and dependencies
 
@@ -67,7 +67,10 @@ Physics will plug into step 3 and must not include renderer headers.
 | Sampler | trilinear, Repeat, ≤8× anisotropy (queried) | one shared by all textures |
 | Pipelines (opaque/transparent/wireframe/line) | fixed GPU state + shaders | rebuilt if swapchain format changes |
 | GPU mesh cache | vertex/index buffers per MeshData id+version | renderer, until shutdown |
-| Offscreen viewport image/view/depth | scene render target sampled by ImGui | renderer, rebuilt on panel resize |
+| Offscreen viewport image/view/depth | tone-mapped scene image sampled by ImGui | renderer, rebuilt on panel resize |
+| HDR scene target | RGBA16F (queried, LDR fallback) scene colour before tone mapping | one per frame slot, rebuilt on resize |
+| Shadow map | depth-only image for the first directional castShadow light | renderer, recreated on size change |
+| Sky/tonemap pipelines | fullscreen-triangle passes (analytic sky, tone mapping) | rebuilt if target formats change |
 | Viewport descriptor set | ImGui texture registration for the viewport | EditorUi, recreated with the target |
 | Timestamp query pool | GPU frame timing (2 queries) | one per frame in flight |
 
@@ -82,14 +85,21 @@ function), the instance extensions this window system needs, and the `VkSurfaceK
 
 ## How a frame reaches the GPU
 
-`record()` does not execute anything. It writes commands into a command buffer:
-transition colour+depth, begin rendering (clear), set viewport (negative height:
-the single Y-flip), bind descriptor set, then per visible item bind pipeline,
-push constants (model + material), bind buffers, draw. Opaque first,
-transparent sorted back-to-front; frustum-culled items never record. End
-rendering, transition for presentation. `submit2` hands the buffer to the
-queue; `presentKHR` asks for the image to be shown. Shaders are GLSL compiled
-by CMake (`glslc`) and embedded as SPIR-V arrays (ADR 0003).
+`recordScene()` does not execute anything. It writes commands into a command
+buffer in three passes (M5, ADR 0006), identical for the sandbox swapchain
+and the editor viewport: (1) shadow pass — casters drawn depth-only from the
+fitted directional-light camera into the shadow map, then a barrier to
+shader-read; (2) HDR scene pass — analytic sky fullscreen triangle, then
+meshes into the RGBA16F target (negative viewport height: the single
+Y-flip), opaque first, transparent sorted back-to-front, frustum-culled
+items never record; (3) tone-map pass — fullscreen triangle sampling the
+HDR target, exposure + ACES/Reinhard/none curve, writing linear values into
+the sRGB final image so hardware encodes once. `submit2` hands the buffer
+to the queue; `presentKHR` asks for the image to be shown. Shaders are GLSL
+compiled by CMake (`glslc`) and embedded as SPIR-V arrays (ADR 0003).
+Environment/post settings travel in FrameData; shadow fitting, sky SH and
+tone curves are pure maths in `nebula/renderer/RenderMath.hpp`, unit-tested
+without a GPU.
 
 ## Synchronization
 
@@ -110,10 +120,10 @@ The CPU and GPU run at the same time, so order must be stated explicitly.
 - The fence is reset only after a successful acquire, so an early return cannot deadlock.
 - `waitIdle` is used only on swapchain recreation and shutdown.
 
-## Editor frame (M4)
+## Editor frame (M4, HDR path M5)
 
-`EditorUi::render()` records one command buffer: scene pass into the
-offscreen viewport image (swapchain format, so pipelines are reused),
+`EditorUi::render()` records one command buffer: the shared three-pass
+scene path (shadow, HDR, tone-map) into the offscreen viewport image,
 barrier to shader-read, then the ImGui pass into the acquired swapchain
 image with dynamic rendering. Same fence/semaphore pattern as `drawFrame`;
 `waitIdle` only when the viewport target is recreated on panel resize.
