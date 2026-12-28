@@ -1,4 +1,4 @@
-# Architecture (as of version 0.9)
+# Architecture (as of version 0.10)
 
 ## Modules and dependencies
 
@@ -70,6 +70,18 @@ scene ──buildFrame()──> FrameData ──> renderer        plain data, no
   (tiled all-pairs, ping-pong buffers, same 32 B layout, shared
   billboard pipeline) is float32 and visual, deliberately separate
   from the verified double-precision `PhysicsWorld`.
+- Shadows/post (M10, ADR 0011): spot (perspective) and point (six-face
+  cube) shadow maps join the directional map, caps 1 directional /
+  4 spot / 2 point casters, first in scene order win, one 2D/cube map
+  per slot (descriptor set 0 bindings 3-8, white fallbacks). Cube
+  faces render with positive-height viewport + clockwise-front-face
+  pipelines; receiver depth is planar (major-axis), not radial. MSAA
+  (default 4x, clamped to queried format/device limits) multisamples
+  the HDR scene pass and resolves into the HDR target before a
+  half-resolution bright-pass + separable Gaussian bloom chain,
+  composited in the tone-map pass. SSAO evaluated, deferred.
+  Validation: `--validation`/`NEBULA_VALIDATION` toggle, sync checks
+  on, exit 2 on errors (docs/VALIDATION.md, tutorial 20).
 - The visual editor (`editor/`, M4) is a separate executable behind
   `NEBULA_BUILD_EDITOR`. Panels include `<imgui.h>` and call
   `nebula::Editor`; the SDL3/Vulkan ImGui backends and the offscreen
@@ -142,14 +154,21 @@ function), the instance extensions this window system needs, and the `VkSurfaceK
 buffer in passes (M5, ADR 0006; compute section M9, ADR 0010), identical
 for the sandbox swapchain and the editor viewport: (0) compute section —
 streaming copies, particle/N-body dispatches (timestamped; see
-Synchronization); (1) shadow pass — casters drawn depth-only from the
-fitted directional-light camera into the shadow map, then a barrier to
+Synchronization); (1) shadow passes (M10, ADR 0011) — casters drawn
+depth-only into the directional map, up to four spot maps and up to two
+point cube maps (six faces each, positive-height viewport: cube
+sampling is Y-mirrored against the mesh convention), first
+`castShadow` lights in scene order win the slots, then barriers to
 shader-read; (2) HDR scene pass — analytic sky fullscreen triangle, then
 meshes into the RGBA16F target (negative viewport height: the single
-Y-flip), opaque first, transparent sorted back-to-front, frustum-culled
-items never record; (3) tone-map pass — fullscreen triangle sampling the
-HDR target, exposure + ACES/Reinhard/none curve, writing linear values into
-the sRGB final image so hardware encodes once. `submit2` hands the buffer
+Y-flip), optionally multisampled and resolved into the HDR target
+(MSAA count queried/clamped, default 4x), opaque first, transparent
+sorted back-to-front, frustum-culled items never record; (3) bloom —
+half-resolution bright pass (exposure applied before the threshold) +
+separable blur, composited in (4) the tone-map pass — fullscreen
+triangle sampling the HDR target, exposure + bloom + ACES/Reinhard/none
+curve, writing linear values into the sRGB final image so hardware
+encodes once. `submit2` hands the buffer
 to the queue; `presentKHR` asks for the image to be shown. Shaders are GLSL
 compiled by CMake (`glslc`) and embedded as SPIR-V arrays (ADR 0003).
 Environment/post settings travel in FrameData; shadow fitting, sky SH and
@@ -183,9 +202,11 @@ The CPU and GPU run at the same time, so order must be stated explicitly.
   global host-write barrier before transfer/compute/vertex reads;
   N-body ping-pong compute -> compute between substeps, final write ->
   vertex read. Single graphics queue, two frames in flight, descriptor
-  sets 0 frame / 1 material-or-particle-SSBO / 2 instances. No
-  validation layer on the Linux dev box — this reasoning plus the owed
-  Windows validation run is the correctness story until then.
+  sets 0 frame / 1 material-or-particle-SSBO / 2 instances. M10 ran
+  the Khronos validation layer with synchronization checks over all
+  of this on lavapipe: no hazards reported (three unrelated bugs
+  found and fixed — see [VALIDATION.md](VALIDATION.md)). A
+  real-GPU/Windows run is still owed.
 
 ## Editor frame (M4, HDR path M5)
 

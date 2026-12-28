@@ -95,14 +95,29 @@ design: true depth-fade soft particles, alpha-particle sorting,
 per-instance compute culling/compaction, particle-particle/scene-mesh
 collision, GPU cloth/soft, Barnes-Hut, GPU readback, async compute queue.
 
+**M10 – Polish/validation (0.10, chosen over fluids).** Khronos
+validation layer + synchronization checks over M3–M9 demos on lavapipe
+(three bugs fixed: maintenance4 feature, descriptor-pool free flag,
+pipeline-layout descriptor disturbance; docs/VALIDATION.md, tutorial
+20); `--validation`/`NEBULA_VALIDATION` toggle with exit code 2,
+`--play-cycles` stress, `--help` on both apps; spot + point (cube)
+shadow maps with caps 1 directional / 4 spot / 2 point, MSAA on the
+HDR target (default 4x) and bloom, all with inspector controls,
+serialization and undo (ADR 0011; SSAO evaluated and deferred there);
+hinge angle continuous across ±π (limits beyond ±π work, tested);
+ground diagonal striping diagnosed as bump-normal texture aliasing
+(not shadows/MSAA) and mitigated in the demo; examples fixed to build
+as subprojects; GitHub Actions workflows prepared (Linux pinned deps,
+Windows MSYS2 best-effort untested) for the owner to add manually —
+the Muse GitHub App cannot push `.github/workflows/`.
+
 ## Next (dependency order)
-- **M10 – Fluids or polish (decide).** SPH fluids on the M9 compute
-  foundation (spatial hashing, density/pressure kernels, surface
-  rendering is the hard part), or a polish/validation milestone:
-  Windows validation-layer pass over M3–M9 barriers, point/spot shadows,
-  MSAA/bloom/SSAO (deferred in ADR 0006).
-- **M11+** Post-processing (bloom, SSAO, DOF), MSAA, LOD, audio,
-  GPU cloth/soft (XPBD on compute), per-instance culling.
+- **Owed first:** Windows/MinGW build + real-GPU validation run
+  (tutorial 20 commands), and adding the CI workflows.
+- **M11 – SPH fluids** on the M9 compute foundation (spatial hashing,
+  density/pressure kernels; surface rendering is the hard part).
+- **M12+** SSAO/DOF, LOD, audio, GPU cloth/soft (XPBD on compute),
+  per-instance culling.
 
 ## Rules
 One milestone at a time; each lands built, tested, documented and demoed.

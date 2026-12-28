@@ -29,8 +29,8 @@ function(nebula_add_shader source array_name)
         COMMAND "${NEBULA_GLSLC}" --target-env=vulkan1.3 -O "${source}" -o "${spv}"
         COMMAND "${CMAKE_COMMAND}"
                 -DINPUT=${spv} -DOUTPUT=${header} -DNAME=${array_name}
-                -P "${CMAKE_SOURCE_DIR}/cmake/EmbedBinary.cmake"
-        DEPENDS "${source}" "${CMAKE_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+                -P "${NEBULA_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        DEPENDS "${source}" "${NEBULA_SOURCE_DIR}/cmake/EmbedBinary.cmake"
         COMMENT "Compiling shader ${file_name}"
         VERBATIM
     )

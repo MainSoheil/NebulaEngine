@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(Nebula VERSION 0.9.0 LANGUAGES CXX)
+project(Nebula VERSION 0.10.0 LANGUAGES CXX)
+
+# Nebula's own root, correct even when Nebula is a subproject
+# (examples/minimal, examples/physics-orbit) where CMAKE_SOURCE_DIR
+# points at the example. M10 fix: the examples did not build before.
+set(NEBULA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,8 +41,8 @@ if(NEBULA_BUILD_EDITOR)
     )
     add_library(nebula::imgui ALIAS nebula_imgui)
     target_include_directories(nebula_imgui SYSTEM PUBLIC
-        "${CMAKE_SOURCE_DIR}/third_party/imgui"
-        "${CMAKE_SOURCE_DIR}/third_party/imgui/backends"
+        "${NEBULA_SOURCE_DIR}/third_party/imgui"
+        "${NEBULA_SOURCE_DIR}/third_party/imgui/backends"
     )
     # The Vulkan backend loads function pointers through SDL's loader
     # (ImGui_ImplVulkan_LoadFunctions) instead of linking the Vulkan loader,
@@ -58,7 +63,7 @@ if(NEBULA_BUILD_SANDBOX)
 endif()
 # The editor application lives in editor/; the EXISTS guard keeps an
 # editor-ON configure working in a tree where it has not landed yet.
-if(NEBULA_BUILD_EDITOR AND EXISTS "${CMAKE_SOURCE_DIR}/editor/CMakeLists.txt")
+if(NEBULA_BUILD_EDITOR AND EXISTS "${NEBULA_SOURCE_DIR}/editor/CMakeLists.txt")
     add_subdirectory(editor)
 endif()
 

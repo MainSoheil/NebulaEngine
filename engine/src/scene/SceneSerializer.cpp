@@ -244,8 +244,15 @@ std::string serializeScene(const Scene& scene) {
                        env.zenithColor.b, env.horizonColor.r, env.horizonColor.g,
                        env.horizonColor.b, env.groundColor.r, env.groundColor.g,
                        env.groundColor.b, env.skyIntensity, env.ambientIntensity);
-    out << std::format("post toneMapping {} exposure {:.4g}\n",
-                       toneMappingName(scene.post.toneMapping), scene.post.exposure);
+    // MSAA/bloom keys (M10) append after exposure: an older build's post
+    // parser stops at the first unknown key, keeping toneMapping/exposure.
+    out << std::format("post toneMapping {} exposure {:.4g} msaa {} bloom {} "
+                       "bloomThreshold {:.4g} bloomSoftKnee {:.4g} "
+                       "bloomIntensity {:.4g} bloomRadius {:.4g}\n",
+                       toneMappingName(scene.post.toneMapping), scene.post.exposure,
+                       scene.post.msaaSamples, scene.post.bloomEnabled ? 1 : 0,
+                       scene.post.bloomThreshold, scene.post.bloomSoftKnee,
+                       scene.post.bloomIntensity, scene.post.bloomRadius);
     // Physics settings (M7), always written like environment/post. Older
     // builds warn about and skip the unknown statement.
     const physics::PhysicsSettings& phys = scene.physics;
@@ -565,6 +572,18 @@ Scene deserializeScene(const std::string& text) {
                         log::warn("scene line {}: unknown toneMapping '{}', keeping {}",
                                   lineNumber, name, toneMappingName(scene.post.toneMapping));
                 } else if (key == "exposure") scene.post.exposure = reader.number();
+                else if (key == "msaa")
+                    scene.post.msaaSamples = static_cast<int>(reader.number());
+                else if (key == "bloom")
+                    scene.post.bloomEnabled = reader.number() != 0.0f;
+                else if (key == "bloomThreshold")
+                    scene.post.bloomThreshold = reader.number();
+                else if (key == "bloomSoftKnee")
+                    scene.post.bloomSoftKnee = reader.number();
+                else if (key == "bloomIntensity")
+                    scene.post.bloomIntensity = reader.number();
+                else if (key == "bloomRadius")
+                    scene.post.bloomRadius = reader.number();
                 else {
                     log::warn("scene line {}: ignoring unknown post key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line

@@ -20,11 +20,15 @@ constexpr auto kValidationLayer = "VK_LAYER_KHRONOS_validation";
 VKAPI_ATTR vk::Bool32 VKAPI_CALL onValidationMessage(
     vk::DebugUtilsMessageSeverityFlagBitsEXT severity, vk::DebugUtilsMessageTypeFlagsEXT,
     const vk::DebugUtilsMessengerCallbackDataEXT* data, void* userData) {
+    auto* counts = static_cast<ValidationMessageCounts*>(userData);
     if (severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError) {
         log::error("Vulkan: {}", data->pMessage);
-        if (auto* counter = static_cast<std::atomic<std::uint32_t>*>(userData)) ++*counter;
+        if (counts) ++counts->errors;
     } else {
+        // The messenger subscribes to warning+error only, so anything
+        // that is not an error here is a warning.
         log::warn("Vulkan: {}", data->pMessage);
+        if (counts) ++counts->warnings;
     }
     return vk::False; // never abort the call that triggered the message
 }
@@ -80,9 +84,9 @@ std::string versionString(std::uint32_t v) {
 } // namespace
 
 VulkanContext::VulkanContext(const Window& window, bool validation,
-                             std::atomic<std::uint32_t>* validationErrors)
+                             ValidationMessageCounts* validationMessages)
     : context_(platform::vulkanGetInstanceProcAddr()) {
-    createInstance(validation, validationErrors);
+    createInstance(validation, validationMessages);
     surface_ = vk::raii::SurfaceKHR(
         instance_, platform::createVulkanSurface(window, static_cast<VkInstance>(*instance_)));
     pickPhysicalDevice(); // needs the surface, to check presentation support
@@ -90,7 +94,7 @@ VulkanContext::VulkanContext(const Window& window, bool validation,
 }
 
 void VulkanContext::createInstance(bool validation,
-                                   std::atomic<std::uint32_t>* validationErrors) {
+                                   ValidationMessageCounts* validationMessages) {
     const auto loaderVersion = context_.enumerateInstanceVersion();
     log::info("Vulkan loader {}", versionString(loaderVersion));
     if (loaderVersion < vk::ApiVersion13) {
@@ -130,7 +134,7 @@ void VulkanContext::createInstance(bool validation,
         .messageSeverity = Severity::eWarning | Severity::eError,
         .messageType = Type::eGeneral | Type::eValidation | Type::ePerformance,
         .pfnUserCallback = &onValidationMessage,
-        .pUserData = validationErrors,
+        .pUserData = validationMessages,
     };
 
     // Also check for missing or wrong barriers, not only invalid API usage.
@@ -201,9 +205,19 @@ void VulkanContext::createDevice() {
     };
     // dynamicRendering: no VkRenderPass/VkFramebuffer objects.
     // synchronization2: barriers that state stage and access together.
+    // maintenance4: queried, not assumed -- particles.comp uses
+    // LocalSizeId (specialization-constant workgroup size), which the
+    // spec only allows with this feature enabled. A GPU without it
+    // gets particles disabled by the renderer, not an invalid module.
+    maintenance4_ =
+        physicalDevice_.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                     vk::PhysicalDeviceVulkan13Features>()
+            .get<vk::PhysicalDeviceVulkan13Features>()
+            .maintenance4 == vk::True;
     const vk::PhysicalDeviceVulkan13Features features13{
         .synchronization2 = vk::True,
         .dynamicRendering = vk::True,
+        .maintenance4 = maintenance4_ ? vk::True : vk::False,
     };
     // Wireframe polygon mode is optional hardware support: query, then enable
     // only if present. The renderer falls back gracefully without it.
@@ -238,6 +252,7 @@ void VulkanContext::createDevice() {
               computeSupported_ ? "supported" : "NOT supported on the graphics queue",
               maxComputeWorkGroupInvocations_, maxComputeWorkGroupCountX_,
               maxStorageBufferRange_ / (1024 * 1024));
+    log::info("GPU maintenance4: {}", maintenance4_ ? "supported" : "NOT supported");
 
     // Enable VK_KHR_dynamic_rendering when offered (see VulkanContext.hpp):
     // the feature itself is already on through the Vulkan 1.3 feature struct

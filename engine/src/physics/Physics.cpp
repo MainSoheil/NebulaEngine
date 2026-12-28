@@ -1273,7 +1273,7 @@ void PhysicsWorld::buildJointRows(double dt, std::vector<JointRow>& rows) {
     for (std::size_t j = 0; j < joints_.size(); ++j) {
         Joint& joint = joints_[j];
         if (joint.broken) continue;
-        const JointRuntime& runtime = jointRuntime_[j];
+        JointRuntime& runtime = jointRuntime_[j]; // hinge unwrap state
         const JointDefinition& definition = joint.definition;
         const Vec3 pointA = anchorWorld(runtime.a, definition.anchorA);
         const Vec3 pointB = anchorWorld(runtime.b, definition.anchorB);
@@ -1395,8 +1395,28 @@ void PhysicsWorld::buildJointRows(double dt, std::vector<JointRow>& rows) {
             };
             const Vec3 refA = referenceWorld(runtime.a, runtime.referenceA);
             const Vec3 refB = referenceWorld(runtime.b, runtime.referenceB);
-            joint.angle = wrapAngle(std::atan2(glm::dot(glm::cross(refA, refB), axis),
-                                               glm::dot(refA, refB)));
+            // Continuous angle: atan2 only knows (-pi, pi], so unwrap
+            // against the previous wrapped value. Without this a hinge
+            // rotating through +-pi teleports to the opposite limit
+            // (angle jumps +3.13 -> -3.13) and limits beyond +-pi can
+            // never engage. buildJointRows runs twice per step (velocity
+            // + positional); the second call sees ~the same orientation,
+            // so the delta is ~0 and unwrapping is idempotent. A hinge
+            // spun more than pi in one step would alias -- at 120 Hz
+            // that needs >377 rad/s, far past stable simulation anyway.
+            const double wrapped =
+                wrapAngle(std::atan2(glm::dot(glm::cross(refA, refB), axis),
+                                     glm::dot(refA, refB)));
+            if (!runtime.hingeAngleInitialized) {
+                runtime.hingeWrappedAngle = wrapped;
+                runtime.hingeContinuousAngle = wrapped;
+                runtime.hingeAngleInitialized = true;
+            } else {
+                runtime.hingeContinuousAngle +=
+                    wrapAngle(wrapped - runtime.hingeWrappedAngle);
+                runtime.hingeWrappedAngle = wrapped;
+            }
+            joint.angle = runtime.hingeContinuousAngle;
             if (definition.enableLimits) {
                 const double rowVelocity =
                     glm::dot(angularVelocityOf(runtime.b) -

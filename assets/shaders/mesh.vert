@@ -32,6 +32,12 @@ layout(set = 0, binding = 0) uniform Frame {
     vec4 sunColor;       // rgb = sun colour, w = sun intensity
     vec4 skySh[4];       // L0+L1 SH of sky radiance (rgb per coeff)
     vec4 postParams;     // x = exposure, y = output is sRGB-encoded by HW
+    mat4 spotShadowViewProjection[4]; // per spot shadow slot (M10)
+    vec4 spotShadowParams[4];  // x bias, y normal bias, z PCF radius, w 1/size
+    vec4 pointShadowParams[2]; // same, per point cube slot
+    vec4 pointShadowRange[2];  // x near, y far (metres) per point slot
+    ivec4 shadowSlots[2];      // shadow code per light (renderMath::assignShadowSlots)
+    vec4 bloomParams;          // x threshold, y soft knee, z intensity, w enabled
 } frame;
 
 layout(push_constant) uniform Push {

@@ -220,7 +220,8 @@ struct JointDefinition {
     Vec3 axisB{0.0, 0.0, 1.0}; // Hinge/Prismatic, local to B
     double restLength = -1.0;  // Distance/Spring; < 0 = current distance
     bool enableLimits = false;
-    double minLimit = 0.0; // hinge rad / prismatic m / distance m
+    double minLimit = 0.0; // hinge rad (continuous, may exceed +-pi) /
+                           // prismatic m / distance m
     double maxLimit = 0.0;
     double stiffness = 100.0; // Spring, N/m
     double damping = 1.0;     // Spring, N s/m along the spring
@@ -242,7 +243,9 @@ struct Joint {
     double constraintError = 0.0; // m or rad, largest row error, last step
     double lastImpulse = 0.0;     // N s summed over rows, last step
     double lastForce = 0.0;       // N (spring: |F|)
-    double angle = 0.0;           // Hinge current angle, rad
+    double angle = 0.0;           // Hinge angle, rad, CONTINUOUS: unwrapped
+                                  // across +-pi, so it counts revolutions
+                                  // and limits beyond +-pi work (M10)
     double translation = 0.0;     // Prismatic current translation, m
     double length = 0.0;          // Distance/Spring current length, m
 };
@@ -610,6 +613,9 @@ private:
         Vec3 referenceB{1.0, 0.0, 0.0};
         Quat relativeOrientation{1.0, 0.0, 0.0, 0.0}; // prismatic lock
         double translationOrigin = 0.0;               // prismatic s at creation
+        double hingeWrappedAngle = 0.0; // last atan2 result in (-pi, pi]
+        double hingeContinuousAngle = 0.0; // unwrapped hinge angle
+        bool hingeAngleInitialized = false;
         std::array<double, 8> warm{};                 // per-slot impulses
     };
 

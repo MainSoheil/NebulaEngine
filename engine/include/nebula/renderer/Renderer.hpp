@@ -1,8 +1,8 @@
 #pragma once
 
 #include "nebula/renderer/FrameData.hpp"
+#include "nebula/renderer/Validation.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,9 +19,9 @@ struct RendererConfig {
     bool validation = true;
 #endif
     bool vsync = true;
-    // Optional. Counts validation errors, including ones reported during shutdown,
-    // so it must outlive the renderer.
-    std::atomic<std::uint32_t>* validationErrors = nullptr;
+    // Optional. Counts validation messages by severity, including ones
+    // reported during shutdown, so it must outlive the renderer.
+    ValidationMessageCounts* validationMessages = nullptr;
 };
 
 // What the last drawn frame actually cost. Measured, never estimated: GPU
@@ -44,11 +44,27 @@ struct RenderStats {
     std::size_t textureBytes = 0;    // approximate GPU texture memory (with mips)
     std::uint32_t viewportWidth = 0;
     std::uint32_t viewportHeight = 0;
-    // Shadow pass (M5): draws/triangles rendered into shadow maps, and the
-    // edge length of the largest shadow map used (0 = no shadow pass ran).
+    // Shadow passes (M5 directional, M10 spot/point): draws/triangles
+    // rendered into shadow maps across every shadow pass this frame (a
+    // point light counts its six cube faces), the edge length of the
+    // largest shadow map used (0 = no shadow pass ran), and how many
+    // lights of each type actually got a shadow slot (caps in Light.hpp).
     std::uint32_t shadowDrawCalls = 0;
     std::uint32_t shadowTriangles = 0;
     std::uint32_t shadowMapSize = 0;
+    std::uint32_t shadowLights = 0; // total shadow-casting lights this frame
+    std::uint32_t directionalShadowLights = 0;
+    std::uint32_t spotShadowLights = 0;
+    std::uint32_t pointShadowLights = 0;
+    // MSAA sample count actually used for the HDR scene pass (M10):
+    // PostSettings::msaaSamples clamped to queried GPU/format support.
+    // 1 = MSAA off. Compare against the requested count to see clamping.
+    std::uint32_t msaaSamples = 1;
+    // Bloom (M10): true when the bright/blur/composite chain ran this
+    // frame, and the half-resolution target size it ran at.
+    bool bloomEnabled = false;
+    std::uint32_t bloomWidth = 0;
+    std::uint32_t bloomHeight = 0;
     // True when the frame was rendered into an HDR target and tone mapped
     // (PostSettings), false for a direct-to-swapchain LDR path.
     bool hdrEnabled = false;

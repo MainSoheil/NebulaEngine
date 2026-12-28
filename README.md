@@ -1,11 +1,14 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.9** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.10** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
-lighting with directional shadow mapping (PCF, configurable quality),
+lighting with directional + spot + point (cube) shadow mapping
+(PCF, configurable quality; caps 1 directional / 4 spot / 2 point
+shadow-casting lights, ADR 0011), MSAA on the HDR target (default
+4x, GPU-clamped) and bloom,
 an analytic sky with spherical-harmonics environment lighting, an HDR
 (RGBA16F) pipeline with ACES/Reinhard tone mapping and exposure, fog,
 transparency, frustum culling, a Dear ImGui visual editor
@@ -30,7 +33,10 @@ one draw call from a storage buffer; streaming ring-buffer uploads
 replacing synchronous staging for dynamic meshes and instance data;
 and a stretch GPU N-body galaxy, all-pairs shared-memory-tiled compute,
 float32 and visual — deliberately separate from the verified
-double-precision physics; ADR 0010), and screenshots.
+double-precision physics; ADR 0010), Khronos validation-layer
+verification with synchronization checks (three bugs found and fixed;
+`--validation`/`NEBULA_VALIDATION`, exit code 2 on validation errors;
+docs/VALIDATION.md), `--help` on both apps, and screenshots.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -51,7 +57,11 @@ The editor is optional: `-DNEBULA_BUILD_EDITOR=OFF` builds engine, sandbox,
 examples and tests without Dear ImGui.
 
 Linux: `cmake --preset linux-debug && cmake --build --preset linux-debug`
-(SDL3, Vulkan headers, GLM and glslc from your distro or `CMAKE_PREFIX_PATH`).
+then `ctest --preset linux-debug` and `./build/linux-debug/bin/nebula_sandbox`
+(SDL3, Vulkan headers + Vulkan-Hpp, GLM and glslc from your distro or
+`-DCMAKE_PREFIX_PATH=<prefix>`; note Ubuntu 24.04 has no `libsdl3-dev`,
+so SDL3 may need a source build into a prefix — the CI workflow in
+`.github/workflows/linux.yml` shows the pinned-tarball recipe).
 
 Prerequisites and troubleshooting: [docs/tutorial/02-setup.md](docs/tutorial/02-setup.md).
 
@@ -65,7 +75,9 @@ light/physics/joints/cloth/soft body/particles/instancing/N-body), asset browser
 (incl. physics energy/momentum, joint constraint error and cloth/soft
 diagnostics during Play). Toolbar: save/load, Play/Pause/
 Step/Stop with snapshot isolation, local/world gizmo axes, snapping,
-grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
+grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). No native file dialogs
+yet: scene/model/texture paths are text fields in the toolbar and
+Assets panel. Details:
 [docs/tutorial/14-visual-editor.md](docs/tutorial/14-visual-editor.md).
 
 ## Sandbox controls
@@ -81,7 +93,10 @@ grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
   `Shift+Left/Right` exposure
 - **Simulation:** `Space` pause, `N` step, `Up/Down` speed, `R` reset, `Esc` quit
 
-CLI: `--frames N` smoke run (exit 0 = no validation errors),
+CLI: `--help` lists every flag. `--frames N` smoke run (exit 0 = no validation errors),
+`--validation|--no-validation` (or `NEBULA_VALIDATION=1|0`; see
+[docs/VALIDATION.md](docs/VALIDATION.md)), `--play-cycles N` play/stop
+stress,
 `--screenshot out.ppm`, `--scene file.nebula`, `--exposure X`,
 `--tonemap aces|reinhard|none`, `--model file.gltf|file.glb` (import
 into the demo scene; try `assets/models/nebula-sample.gltf`),
@@ -90,7 +105,9 @@ with `--play` to simulate immediately,
 `--particles-demo fountain|galaxy|fireworks [--particles-count N]`
 (default capacity 120,000), `--instancing-demo` (4,096 crates, one
 instanced draw), `--nbody-demo [--particles-count N]` (GPU N-body,
-default 16,384 bodies). Scene files:
+default 16,384 bodies), `--shadow-demo` (spot + point shadows),
+`--post-demo` (MSAA + bloom), `--no-shadows`, `--msaa 1|2|4|8`,
+`--bloom on|off`. Scene files:
 `assets/scenes/particles-fountain.nebula`,
 `assets/scenes/instancing-field.nebula`. Compute, particles,
 instancing and streaming: [docs/tutorial/19-compute-particles.md](docs/tutorial/19-compute-particles.md).
@@ -113,7 +130,7 @@ examples/physics-orbit/  headless physics experiment (no window/GPU)
 assets/shaders/          GLSL sources
 assets/models/           sample glTF model (generated, see tools/)
 tests/                   GPU-free unit tests
-docs/tutorial/           19-part tutorial & developer guide
+docs/tutorial/           20-part tutorial & developer guide
 third_party/stb/         vendored stb_image (public domain)
 third_party/imgui/       vendored Dear ImGui 1.91.8 docking (MIT)
 third_party/cgltf/       vendored cgltf 1.15 (MIT)

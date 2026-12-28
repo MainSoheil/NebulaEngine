@@ -12,6 +12,7 @@
 #include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/RenderMath.hpp"
 #include "nebula/renderer/Texture.hpp"
+#include "nebula/renderer/Validation.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
 
@@ -626,6 +627,251 @@ void shadowCameraFit() {
     CHECK(nearVec(clipToShadowUv({1.0f, 1.0f, 0.5f}), {1.0f, 0.0f, 0.5f}));
     CHECK(nearVec(clipToShadowUv({-1.0f, -1.0f, 0.0f}), {0.0f, 1.0f, 0.0f}));
     CHECK(nearVec(clipToShadowUv({0.0f, 0.0f, 0.25f}), {0.5f, 0.5f, 0.25f}));
+}
+
+
+void spotAndPointShadowCameras() {
+    using namespace renderMath;
+    const auto ndcOf = [](const glm::mat4& vp, glm::vec3 point) {
+        const glm::vec4 clip = vp * glm::vec4{point, 1.0f};
+        return glm::vec3{clip} / clip.w;
+    };
+    // Spot: a point on the cone axis lands at the map centre, a point on
+    // the outer-cone rim lands at the map edge, behind the light is
+    // behind the camera (w < 0), depth is Vulkan [0, 1] and monotonic.
+    const glm::vec3 pos{1.0f, 4.0f, 2.0f};
+    const glm::vec3 dir = glm::normalize(glm::vec3{0.2f, -1.0f, 0.1f});
+    const SpotShadowCamera spot = fitSpotShadowCamera(pos, dir, 35.0f, 20.0f);
+    CHECK(near(spot.fovYDegrees, 70.0f));
+    CHECK(near(spot.farPlane, 20.0f));
+    CHECK(spot.nearPlane > 0.0f && spot.nearPlane < spot.farPlane);
+    const glm::vec3 centre = ndcOf(spot.viewProjection, pos + dir * 5.0f);
+    CHECK(near(centre.x, 0.0f, 1e-4f) && near(centre.y, 0.0f, 1e-4f));
+    CHECK(centre.z > 0.0f && centre.z < 1.0f);
+    // Rim point: rotate the axis by the outer angle around any
+    // perpendicular; its NDC radius must be ~1 (on the frustum edge).
+    const glm::vec3 perp = glm::normalize(glm::cross(dir, glm::vec3{1.0f, 0.0f, 0.0f}));
+    const glm::vec3 rimDir = glm::normalize(
+        dir * std::cos(glm::radians(35.0f)) + perp * std::sin(glm::radians(35.0f)));
+    const glm::vec3 rim = ndcOf(spot.viewProjection, pos + rimDir * 5.0f);
+    CHECK(near(glm::length(glm::vec2{rim.x, rim.y}), 1.0f, 1e-3f));
+    const glm::vec4 behind = spot.viewProjection * glm::vec4{pos - dir * 5.0f, 1.0f};
+    CHECK(behind.w < 0.0f);
+    const float nearDepth = ndcOf(spot.viewProjection, pos + dir * spot.nearPlane).z;
+    const float farDepth = ndcOf(spot.viewProjection, pos + dir * spot.farPlane).z;
+    CHECK(near(nearDepth, 0.0f, 1e-4f));
+    CHECK(near(farDepth, 1.0f, 1e-4f));
+    // Straight-down spot (degenerate up hint) and clamped wide cone.
+    const SpotShadowCamera down =
+        fitSpotShadowCamera({0.0f, 5.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 40.0f, 10.0f);
+    const glm::vec3 downCentre = ndcOf(down.viewProjection, {0.0f, 0.0f, 0.0f});
+    CHECK(near(downCentre.x, 0.0f, 1e-4f) && near(downCentre.y, 0.0f, 1e-4f));
+    CHECK(near(fitSpotShadowCamera(pos, dir, 120.0f, 20.0f).fovYDegrees, 170.0f));
+    CHECK(near(fitSpotShadowCamera(pos, dir, 0.0f, 20.0f).fovYDegrees, 1.0f));
+    // Zero direction / tiny range stay finite and usable.
+    const SpotShadowCamera degenerate = fitSpotShadowCamera(pos, {0.0f, 0.0f, 0.0f}, 30.0f, 0.0f);
+    CHECK(degenerate.nearPlane < degenerate.farPlane);
+    CHECK(std::isfinite(ndcOf(degenerate.viewProjection, pos + glm::vec3{0.0f, -1.0f, 0.0f}).z));
+
+    // Point cube: each face centre direction projects to the face
+    // centre, face-edge directions land on the shared edge (NDC radius
+    // component ~1), and the six faces agree on depth at equal distance.
+    const glm::vec3 lightPos{0.5f, 2.0f, -1.0f};
+    const PointShadowCamera point = fitPointShadowCamera(lightPos, 15.0f);
+    CHECK(near(point.farPlane, 15.0f));
+    for (int face = 0; face < 6; ++face) {
+        const glm::vec3 faceDir = pointShadowFaceDirection(face);
+        const glm::vec3 c = ndcOf(point.viewProjection[face], lightPos + faceDir * 3.0f);
+        CHECK(near(c.x, 0.0f, 1e-4f) && near(c.y, 0.0f, 1e-4f));
+        CHECK(near(c.z, pointShadowDepth(3.0f, point.nearPlane, point.farPlane), 1e-4f));
+        // A direction 45 degrees toward the face's up hint is on the
+        // edge of the face toward that hint: NDC y = +1, x still
+        // centred. This pins the up-hint table: get a hint wrong and
+        // the rendered face is rotated vs samplerCube (cube faces
+        // render with a positive-height viewport, unlike the mesh
+        // pass -- see RendererImpl recordShadowInstance).
+        const glm::vec3 edgeDir =
+            glm::normalize(faceDir + pointShadowFaceUp(face));
+        const glm::vec3 e = ndcOf(point.viewProjection[face], lightPos + edgeDir * 3.0f);
+        CHECK(near(e.x, 0.0f, 1e-3f));
+        CHECK(near(e.y, 1.0f, 1e-3f));
+    }
+    // Planar vs radial depth: an off-axis point stores depth from its
+    // major-axis component, not its radial distance. The mesh shader's
+    // receiver depth must use the same planar value or everything
+    // off-axis self-shadows (found by rendering, M10).
+    {
+        const glm::vec3 offAxis{2.0f, 1.0f, -0.5f}; // +X face, radial 2.29
+        const glm::vec3 n = ndcOf(point.viewProjection[0], lightPos + offAxis);
+        CHECK(near(n.z, pointShadowDepth(2.0f, point.nearPlane, point.farPlane), 1e-4f));
+        CHECK(!near(n.z,
+                    pointShadowDepth(glm::length(offAxis), point.nearPlane, point.farPlane),
+                    1e-4f));
+    }
+    // Depth curve anchors + monotonicity.
+    CHECK(near(pointShadowDepth(point.nearPlane, point.nearPlane, point.farPlane), 0.0f, 1e-5f));
+    CHECK(near(pointShadowDepth(point.farPlane, point.nearPlane, point.farPlane), 1.0f, 1e-5f));
+    CHECK(pointShadowDepth(1.0f, 0.1f, 20.0f) < pointShadowDepth(2.0f, 0.1f, 20.0f));
+    CHECK(pointShadowDepth(2.0f, 0.1f, 20.0f) < pointShadowDepth(10.0f, 0.1f, 20.0f));
+}
+
+void shadowSlotSelection() {
+    using namespace renderMath;
+    const auto caster = [](LightType type) {
+        Light light;
+        light.type = type;
+        light.castShadow = true;
+        return light;
+    };
+    // First-come per type, caps 1 directional / 4 spot / 2 point.
+    std::vector<Light> lights;
+    lights.push_back(caster(LightType::Spot));        // spot slot 0 -> code 2
+    lights.push_back(caster(LightType::Directional)); // code 1
+    lights.push_back(caster(LightType::Point));       // point slot 0 -> code 6
+    lights.push_back(caster(LightType::Directional)); // dropped (cap 1)
+    lights.push_back(caster(LightType::Point));       // point slot 1 -> code 7
+    lights.push_back(caster(LightType::Point));       // dropped (cap 2)
+    Light off = caster(LightType::Spot);
+    off.castShadow = false;
+    lights.push_back(off);                            // unshadowed, no slot used
+    lights.push_back(caster(LightType::Spot));        // spot slot 1 -> code 3
+    const ShadowSlotAssignment a = assignShadowSlots(lights);
+    CHECK(a.code[0] == 2 && a.code[1] == 1 && a.code[2] == 6 && a.code[3] == 0);
+    CHECK(a.code[4] == 7 && a.code[5] == 0 && a.code[6] == 0 && a.code[7] == 3);
+    CHECK(a.directional == 1 && a.spot == 2 && a.point == 2 && a.dropped == 2);
+    // Spot cap: five spot casters, the fifth drops.
+    std::vector<Light> spots(5, caster(LightType::Spot));
+    const ShadowSlotAssignment b = assignShadowSlots(spots);
+    CHECK(b.spot == kMaxSpotShadowLights && b.dropped == 1 && b.code[4] == 0);
+    // Empty / no casters.
+    const ShadowSlotAssignment c = assignShadowSlots({});
+    CHECK(c.directional == 0 && c.spot == 0 && c.point == 0 && c.dropped == 0);
+}
+
+void postSettingsValidation() {
+    using namespace renderMath;
+    // MSAA normalisation + clamp to a supported mask (bit s = s samples).
+    const std::uint32_t mask124 = (1u << 1) | (1u << 2) | (1u << 4);
+    CHECK(clampMsaaSamples(4, mask124) == 4);
+    CHECK(clampMsaaSamples(8, mask124) == 4);  // unsupported -> step down
+    CHECK(clampMsaaSamples(3, mask124) == 2);  // round down to power of two
+    CHECK(clampMsaaSamples(1, mask124) == 1);
+    CHECK(clampMsaaSamples(0, mask124) == 1);
+    CHECK(clampMsaaSamples(-4, mask124) == 1);
+    CHECK(clampMsaaSamples(64, mask124) == 4);
+    CHECK(clampMsaaSamples(8, (1u << 1)) == 1); // no MSAA support at all
+    CHECK(clampMsaaSamples(8, 0) == 1);         // empty mask still yields 1
+
+    // Sanitised post settings: NaNs become defaults, ranges clamp.
+    PostSettings bad;
+    bad.exposure = std::numeric_limits<float>::quiet_NaN();
+    bad.msaaSamples = 7;
+    bad.bloomThreshold = -2.0f;
+    bad.bloomSoftKnee = 5.0f;
+    bad.bloomIntensity = std::numeric_limits<float>::infinity();
+    bad.bloomRadius = 0.0f;
+    const PostSettings clean = bad.sanitized();
+    CHECK(near(clean.exposure, 1.0f));
+    CHECK(clean.msaaSamples == 4);
+    CHECK(near(clean.bloomThreshold, 0.0f));
+    CHECK(near(clean.bloomSoftKnee, 1.0f));
+    CHECK(near(clean.bloomIntensity, 0.35f));
+    CHECK(near(clean.bloomRadius, 0.25f));
+    PostSettings good;
+    good.msaaSamples = 8;
+    CHECK(good.sanitized().msaaSamples == 8);
+    good.msaaSamples = 0;
+    CHECK(good.sanitized().msaaSamples == 1);
+
+    // Bloom soft threshold: 0 well below, 1 well above, 0.5 at the
+    // threshold, monotonic between; zero threshold blooms everything.
+    CHECK(near(bloomWeight(0.0f, 1.0f, 0.5f), 0.0f));
+    CHECK(near(bloomWeight(0.5f, 1.0f, 0.5f), 0.0f, 1e-4f));
+    CHECK(near(bloomWeight(1.0f, 1.0f, 0.5f), 0.5f, 1e-4f));
+    CHECK(near(bloomWeight(1.5f, 1.0f, 0.5f), 1.0f, 1e-4f));
+    CHECK(bloomWeight(0.8f, 1.0f, 0.5f) < bloomWeight(1.2f, 1.0f, 0.5f));
+    CHECK(bloomWeight(0.1f, 0.0f, 0.5f) > 0.99f);
+    // Exposure-aware: the same HDR pixel blooms at exposure 4 and not
+    // at exposure 0.25, with the threshold fixed at 1.
+    const glm::vec3 dim = bloomContribution({0.5f, 0.5f, 0.5f}, 0.25f, 1.0f, 0.5f);
+    const glm::vec3 bright = bloomContribution({0.5f, 0.5f, 0.5f}, 4.0f, 1.0f, 0.5f);
+    CHECK(nearVec(dim, {0.0f, 0.0f, 0.0f}, 1e-4f));
+    CHECK(nearVec(bright, {2.0f, 2.0f, 2.0f}, 1e-3f));
+    // Negatives clamp instead of producing negative glow.
+    CHECK(nearVec(bloomContribution({-3.0f, -1.0f, 0.0f}, 1.0f, 1.0f, 0.5f),
+                  {0.0f, 0.0f, 0.0f}, 1e-4f));
+}
+
+void postSettingsSerializationAndUndo() {
+    Scene scene;
+    scene.post.msaaSamples = 8;
+    scene.post.bloomEnabled = false;
+    scene.post.bloomThreshold = 1.75f;
+    scene.post.bloomSoftKnee = 0.25f;
+    scene.post.bloomIntensity = 0.9f;
+    scene.post.bloomRadius = 2.5f;
+    // Spot/point shadow settings round-trip too (they serialized since
+    // M5; M10 is when they take effect).
+    Light spot;
+    spot.type = LightType::Spot;
+    spot.castShadow = true;
+    spot.shadowMapSize = 1024;
+    spot.shadowBias = 0.002f;
+    spot.shadowNormalBias = 0.05f;
+    spot.shadowFilterRadius = 2.0f;
+    scene.createLight("Spot", spot, {0.0f, 5.0f, 0.0f});
+    Light point;
+    point.type = LightType::Point;
+    point.castShadow = true;
+    point.shadowMapSize = 512;
+    scene.createLight("Lamp", point, {2.0f, 2.0f, 0.0f});
+
+    Scene loaded = deserializeScene(serializeScene(scene));
+    CHECK(loaded.post.msaaSamples == 8);
+    CHECK(!loaded.post.bloomEnabled);
+    CHECK(near(loaded.post.bloomThreshold, 1.75f, 1e-3f));
+    CHECK(near(loaded.post.bloomSoftKnee, 0.25f, 1e-3f));
+    CHECK(near(loaded.post.bloomIntensity, 0.9f, 1e-3f));
+    CHECK(near(loaded.post.bloomRadius, 2.5f, 1e-3f));
+    const Entity* loadedSpot = loaded.findByName("Spot");
+    CHECK(loadedSpot && loadedSpot->light && loadedSpot->light->castShadow);
+    if (loadedSpot && loadedSpot->light) {
+        CHECK(loadedSpot->light->shadowMapSize == 1024);
+        CHECK(near(loadedSpot->light->shadowBias, 0.002f, 1e-6f));
+        CHECK(near(loadedSpot->light->shadowFilterRadius, 2.0f, 1e-3f));
+    }
+    const Entity* loadedPoint = loaded.findByName("Lamp");
+    CHECK(loadedPoint && loadedPoint->light && loadedPoint->light->castShadow);
+    if (loadedPoint && loadedPoint->light)
+        CHECK(loadedPoint->light->shadowMapSize == 512);
+
+    // Pre-M10 post line (no msaa/bloom keys) loads with the defaults.
+    const Scene old = deserializeScene(
+        "nebula-scene 1\nscene \"Old\"\npost toneMapping reinhard exposure 0.5\n");
+    const PostSettings defaults;
+    CHECK(old.post.msaaSamples == defaults.msaaSamples);
+    CHECK(old.post.bloomEnabled == defaults.bloomEnabled);
+    CHECK(near(old.post.bloomThreshold, defaults.bloomThreshold));
+
+    // Undo/redo cover MSAA/bloom edits made the editor's way (direct
+    // writes inside a transaction + noteMutation).
+    Scene edited;
+    Editor editor;
+    editor.scene = &edited;
+    editor.beginTransaction("Edit Post");
+    edited.post.msaaSamples = 1;
+    edited.post.bloomEnabled = false;
+    edited.post.bloomIntensity = 1.5f;
+    editor.noteMutation();
+    editor.endTransaction();
+    CHECK(edited.post.msaaSamples == 1 && !edited.post.bloomEnabled);
+    CHECK(editor.undo());
+    CHECK(edited.post.msaaSamples == defaults.msaaSamples);
+    CHECK(edited.post.bloomEnabled == defaults.bloomEnabled);
+    CHECK(near(edited.post.bloomIntensity, defaults.bloomIntensity));
+    CHECK(editor.redo());
+    CHECK(edited.post.msaaSamples == 1 && !edited.post.bloomEnabled);
+    CHECK(near(edited.post.bloomIntensity, 1.5f));
 }
 
 void toneMappingCurves() {
@@ -1788,6 +2034,49 @@ void physicsJointConstraints() {
         CHECK(maxAngle < 0.01);
         CHECK(std::abs(world.findJoint(joint)->angle - (-0.6)) < 0.01);
     }
+    // Hinge angle wrap (M10): the reported angle is continuous across
+    // +-pi. A limit beyond pi must engage, and an unlimited hinge must
+    // count revolutions instead of jumping +pi -> -pi.
+    {
+        physics::PhysicsWorld world;
+        world.settings.gravity = {0.0, 0.0, 0.0};
+        const physics::BodyId arm =
+            addTestBox(world, {0.5, 0.0, 0.0}, {0.5, 0.05, 0.05});
+        const physics::JointId joint = world.addHingeJoint(
+            physics::kNoBody, arm, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, -3.5, 3.5);
+        // Consistent hinge spin: centre velocity = omega x offset.
+        world.find(arm)->angularVelocity = {0.0, 0.0, 3.0};
+        world.find(arm)->velocity = {0.0, 1.5, 0.0};
+        double previous = 0.0;
+        double maxJump = 0.0;
+        double maxAngle = -1e9;
+        for (int i = 0; i < 120 * 4; ++i) {
+            world.step(1.0 / 120.0);
+            const double angle = world.findJoint(joint)->angle;
+            maxJump = std::max(maxJump, std::abs(angle - previous));
+            maxAngle = std::max(maxAngle, angle);
+            previous = angle;
+        }
+        // Before the fix the angle wrapped at pi, never reached the 3.5
+        // stop, and jumped by ~2pi in one step.
+        CHECK(maxJump < 0.1);
+        CHECK(maxAngle < 3.51);
+        CHECK(std::abs(world.findJoint(joint)->angle - 3.5) < 0.02);
+    }
+    {
+        physics::PhysicsWorld world;
+        world.settings.gravity = {0.0, 0.0, 0.0};
+        const physics::BodyId arm =
+            addTestBox(world, {0.5, 0.0, 0.0}, {0.5, 0.05, 0.05});
+        const physics::JointId joint = world.addHingeJoint(
+            physics::kNoBody, arm, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+        world.find(arm)->angularVelocity = {0.0, 0.0, 3.0};
+        world.find(arm)->velocity = {0.0, 1.5, 0.0};
+        for (int i = 0; i < 120 * 5; ++i) world.step(1.0 / 120.0);
+        // 3 rad/s * 5 s = 15 rad if nothing bleeds the spin.
+        CHECK(world.findJoint(joint)->angle > 14.0);
+        CHECK(world.findJoint(joint)->angle < 15.1);
+    }
     // Prismatic slider: off-axis velocity is removed, limit stops travel.
     {
         physics::PhysicsWorld world;
@@ -2530,6 +2819,27 @@ void nbodyConfigAndInitialState() {
     CHECK(frame.nbodySystems.size() == 1);
 }
 
+void validationToggleParsing() {
+    // Accepted spellings, case/whitespace-insensitive.
+    for (const auto* value : {"1", "true", "TRUE", " on ", "Yes"}) {
+        CHECK(parseValidationToggle(value) == std::optional<bool>{true});
+    }
+    for (const auto* value : {"0", "false", "FALSE", " off ", "No"}) {
+        CHECK(parseValidationToggle(value) == std::optional<bool>{false});
+    }
+    // Anything else is unparseable, never silently true/false.
+    for (const auto* value : {"", "2", "enabled", "tru", "-1"}) {
+        CHECK(parseValidationToggle(value) == std::nullopt);
+    }
+    // Precedence: command line > environment > build default.
+    CHECK(resolveValidation(true, false, false));
+    CHECK(!resolveValidation(false, true, true));
+    CHECK(resolveValidation(std::nullopt, true, false));
+    CHECK(!resolveValidation(std::nullopt, false, true));
+    CHECK(resolveValidation(std::nullopt, std::nullopt, true));
+    CHECK(!resolveValidation(std::nullopt, std::nullopt, false));
+}
+
 int main() {
     transformBasics();
     cameraBasics();
@@ -2547,6 +2857,10 @@ int main() {
     undoRedo();
     gizmoDragSession();
     shadowCameraFit();
+    spotAndPointShadowCameras();
+    shadowSlotSelection();
+    postSettingsValidation();
+    postSettingsSerializationAndUndo();
     toneMappingCurves();
     skyAndIrradiance();
     environmentSerialization();
@@ -2581,6 +2895,7 @@ int main() {
     particleAndInstancingSerialization();
     particleEditorUndo();
     nbodyConfigAndInitialState();
+    validationToggleParsing();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

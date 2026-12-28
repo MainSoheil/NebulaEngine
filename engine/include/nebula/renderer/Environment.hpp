@@ -2,6 +2,9 @@
 
 #include <glm/vec3.hpp>
 
+#include <algorithm>
+#include <cmath>
+
 namespace nebula {
 
 // How the HDR linear frame is squeezed into display range at the end of the
@@ -31,6 +34,44 @@ struct EnvironmentSettings {
 struct PostSettings {
     ToneMapping toneMapping = ToneMapping::ACES;
     float exposure = 1.0f; // multiplier applied before tone mapping
+    // MSAA sample count for the HDR scene pass (M10): 1 = off, else
+    // 2/4/8. The renderer clamps this to what the GPU + formats support
+    // (queried, never assumed) and reports the count actually used in
+    // RenderStats::msaaSamples. Changing it recreates the scene
+    // pipelines (a resize-style waitIdle), so it is a quality setting,
+    // not something to animate per frame.
+    int msaaSamples = 4;
+    // Bloom (M10): a bright-pass + separable blur at half resolution,
+    // composited in exposure-scaled HDR space before tone mapping, so
+    // the threshold is in post-exposure units (1.0 = display white
+    // before the curve) and raising exposure blooms more, as a camera
+    // would. See renderMath::bloomContribution for the exact curve the
+    // shader mirrors.
+    bool bloomEnabled = true;
+    float bloomThreshold = 1.0f;  // post-exposure luminance where bloom starts
+    float bloomSoftKnee = 0.5f;   // soft transition width, fraction of threshold
+    float bloomIntensity = 0.35f; // composite multiplier for the blurred glow
+    float bloomRadius = 1.0f;     // blur step scale in half-res texels
+    // Clamp every field to its supported range, replacing non-finite
+    // values with defaults. The renderer, serializer tests and editor
+    // all go through this so an authored NaN or a hand-edited scene
+    // file cannot produce an invalid pipeline or a NaN frame.
+    [[nodiscard]] PostSettings sanitized() const {
+        PostSettings out = *this;
+        const auto finiteOr = [](float value, float fallback) {
+            return std::isfinite(value) ? value : fallback;
+        };
+        out.exposure = std::clamp(finiteOr(out.exposure, 1.0f), 0.0f, 64.0f);
+        // Round down to a power of two in [1, 8]: 3 -> 2, 5..7 -> 4.
+        int samples = 1;
+        while (samples * 2 <= std::min(out.msaaSamples, 8)) samples *= 2;
+        out.msaaSamples = samples;
+        out.bloomThreshold = std::clamp(finiteOr(out.bloomThreshold, 1.0f), 0.0f, 16.0f);
+        out.bloomSoftKnee = std::clamp(finiteOr(out.bloomSoftKnee, 0.5f), 0.0f, 1.0f);
+        out.bloomIntensity = std::clamp(finiteOr(out.bloomIntensity, 0.35f), 0.0f, 4.0f);
+        out.bloomRadius = std::clamp(finiteOr(out.bloomRadius, 1.0f), 0.25f, 4.0f);
+        return out;
+    }
 };
 
 } // namespace nebula

@@ -30,12 +30,23 @@ layout(set = 0, binding = 0) uniform Frame {
     vec4 sunColor;
     vec4 skySh[4];       // L0+L1 SH of sky radiance (rgb per coeff)
     vec4 postParams; // x = exposure, y = 1 if HW sRGB-encodes the output
+    mat4 spotShadowViewProjection[4]; // per spot shadow slot (M10)
+    vec4 spotShadowParams[4];  // x bias, y normal bias, z PCF radius, w 1/size
+    vec4 pointShadowParams[2]; // same, per point cube slot
+    vec4 pointShadowRange[2];  // x near, y far (metres) per point slot
+    ivec4 shadowSlots[2];      // shadow code per light (renderMath::assignShadowSlots)
+    vec4 bloomParams;          // x threshold, y soft knee, z intensity, w enabled
 } frame;
 
 // The HDR scene target for this frame slot (set 0, binding 2). In the LDR
 // fallback this is an sRGB image: sampling decodes it back to linear, so
 // the maths below is identical either way, just with clipped inputs.
 layout(set = 0, binding = 2) uniform sampler2D sceneColor;
+
+// Blurred bloom (set 0, binding 9, M10): already exposure-scaled by the
+// bright pass, so it composites after exposure and before the curve.
+// Always bound; bloomParams.w = 0 skips it.
+layout(set = 0, binding = 9) uniform sampler2D bloomColor;
 
 layout(location = 0) out vec4 outColor;
 
@@ -49,6 +60,9 @@ vec3 aces(vec3 color) {
 void main() {
     vec3 color = max(texture(sceneColor, inUv).rgb, vec3(0.0));
     color *= max(frame.postParams.x, 0.0); // exposure
+    if (frame.bloomParams.w > 0.5) {
+        color += texture(bloomColor, inUv).rgb * frame.bloomParams.z;
+    }
     if (frame.lightCount.w == 1) {
         color = color / (1.0 + color); // Reinhard
     } else if (frame.lightCount.w == 2) {

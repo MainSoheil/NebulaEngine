@@ -7,9 +7,10 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.9: scene/entities, primitives, PBR materials with six
+Current version 0.10: scene/entities, primitives, PBR materials with six
 texture maps (stb_image + procedural, ADR 0004), 3 light types with
-directional shadow mapping, analytic sky + SH environment lighting, HDR
+directional + spot + point (cube) shadow mapping (caps 1/4/2,
+ADR 0011), MSAA HDR (default 4x) + bloom, analytic sky + SH environment lighting, HDR
 RGBA16F pipeline with ACES/Reinhard tone mapping + exposure (ADR 0006),
 editor core with edit/play snapshot isolation, Dear ImGui visual editor
 (vendored 1.91.8 docking, ADR 0005, NEBULA_BUILD_EDITOR), serialization,
@@ -38,10 +39,16 @@ no per-frame submit/fence stall; stretch GPU N-body, tiled all-pairs
 float32 visual sim sharing the billboard path — NOT the verified
 double-precision physics; GPU timestamps now 4 queries incl. compute
 ms), screenshots.
-Next: M10 — candidates SPH fluids on compute, or a polish/validation
-milestone (Windows validation-layer run owed since M3; point/spot
-shadows, MSAA/bloom/SSAO deferred in ADR 0006) — see docs/ROADMAP.md.
-Tutorial: docs/tutorial/ (19 parts).
+M10 polish/validation done on Linux/lavapipe: real Khronos validation
+layer + sync checks over all demos (3 bugs fixed, docs/VALIDATION.md),
+--validation/NEBULA_VALIDATION toggle, --play-cycles stress, --help on
+both apps, hinge angle continuous across +-pi, examples build as
+subprojects (NEBULA_SOURCE_DIR, not CMAKE_SOURCE_DIR). CI workflows in
+.github/workflows/ (Linux pinned-tarball deps; Windows MSYS2
+best-effort UNTESTED) — the GitHub App cannot push .github/, owner
+adds them manually. Still owed: Windows/MinGW build + real-GPU
+validation run. Next: SPH fluids on compute — see docs/ROADMAP.md.
+Tutorial: docs/tutorial/ (20 parts; part 20 = validation/debugging).
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.

@@ -10,6 +10,7 @@
 #include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Texture.hpp"
+#include "nebula/renderer/Validation.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
 
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <exception>
 #include <numbers>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -59,9 +61,16 @@ Scene makeDemoScene() {
         TextureColorSpace::Srgb);
     ground.material.roughnessMap =
         makeNoiseTexture("Ground Roughness", 256, 7, 0.55f, 1.0f, TextureColorSpace::Linear);
-    ground.material.normalMap = makeBumpNormalTexture("Ground Bumps", 256, 8.0f, 0.6f);
+    // Bump frequency x uvScale = 240 normal periods across the plane;
+    // at grazing angles that aliases into diagonal striping (M10 A/B:
+    // present with --no-shadows, barely changed by MSAA -- it is
+    // texture-space normal aliasing, not shadow acne or edge aliasing,
+    // and 8x anisotropy is already on). Keep strength/scale modest so
+    // the pattern reads as surface variation, not stripes. A real fix
+    // is normal-map filtering (Toksvig / LEAN), deferred.
+    ground.material.normalMap = makeBumpNormalTexture("Ground Bumps", 256, 8.0f, 0.35f);
     ground.material.uvScale = {30.0f, 30.0f};
-    ground.material.normalScale = 0.35f;
+    ground.material.normalScale = 0.18f;
 
     Entity& grid = scene.createPrimitive("Grid", {0.0f, 0.01f, 0.0f});
     grid.material.unlit = true;
@@ -712,8 +721,8 @@ Scene makeGalaxyDemo(std::uint32_t particleCount) {
     core.material.albedo = {0.10f, 0.08f, 0.05f, 1.0f};
     core.material.emissive = {1.0f, 0.75f, 0.45f};
     core.material.emissiveIntensity = 6.0f;
-    // Emissive multiplies the emissive map; without one the fallback
-    // is black and the core would not glow at all.
+    // Radial emissive map: bright centre, dimmer rim (the map
+    // modulates emissive colour x intensity).
     core.material.emissiveMap = makeRadialTexture(
         "Core Glow", 128, {1.0f, 0.9f, 0.7f, 1.0f}, {0.4f, 0.25f, 0.1f, 1.0f},
         TextureColorSpace::Srgb);
@@ -865,6 +874,232 @@ Scene makeNBodyDemo(std::uint32_t bodyCount) {
     return scene;
 }
 
+
+// --- M10 rendering demos ----------------------------------------------------
+// Shadow demo: a dark stage lit by two shadow-casting spot lights and
+// one shadow-casting point light (plus a dim unshadowed directional),
+// so every new shadow path is visible at once. Compare with
+// --no-shadows for the A/B. Lamp markers are unlit, so they glow
+// (bloom) without casting a shadow that would block their own light.
+Scene makeShadowDemo() {
+    Scene scene;
+    scene.name = "Shadows: Spot + Point";
+    scene.camera.transform.position = {0.0f, 3.6f, 10.0f};
+    scene.camera.lookAt({0.0f, 0.9f, -0.5f});
+    scene.environment.skyEnabled = true;
+    scene.environment.zenithColor = {0.01f, 0.02f, 0.06f};
+    scene.environment.horizonColor = {0.05f, 0.08f, 0.14f};
+    scene.environment.groundColor = {0.02f, 0.02f, 0.025f};
+    scene.environment.ambientIntensity = 0.30f;
+    scene.ambientLight = {0.012f, 0.014f, 0.02f};
+    scene.fogColor = {0.04f, 0.06f, 0.10f};
+    scene.fogDensity = 0.006f;
+    scene.post.toneMapping = ToneMapping::ACES;
+    scene.post.msaaSamples = 4;
+    scene.post.bloomEnabled = true;
+    scene.post.bloomThreshold = 1.0f;
+    scene.post.bloomIntensity = 0.5f;
+
+    Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
+    ground.name = "Ground";
+    ground.transform.scale = {44.0f, 1.0f, 44.0f};
+    ground.material.albedo = {0.62f, 0.64f, 0.70f, 1.0f};
+    ground.material.roughness = 0.95f;
+    ground.material.baseColorMap = makeCheckerTexture(
+        "Shadow Ground Checker", 256, 2, {0.42f, 0.44f, 0.50f, 1.0f},
+        {0.58f, 0.60f, 0.66f, 1.0f}, TextureColorSpace::Srgb);
+    ground.material.uvScale = {16.0f, 16.0f};
+
+    // Back wall: catches the long spot/point shadows where the camera
+    // can read them.
+    Entity& wall = scene.createPrimitive("Cube", {0.0f, 2.5f, -4.6f});
+    wall.name = "Back Wall";
+    wall.transform.scale = {17.0f, 5.0f, 0.5f};
+    wall.material.albedo = {0.48f, 0.50f, 0.58f, 1.0f};
+    wall.material.roughness = 0.9f;
+
+    const auto pillar = [&](const char* name, const char* primitive, glm::vec3 position,
+                            glm::vec3 scale, glm::vec3 albedo) {
+        Entity& entity = scene.createPrimitive(primitive, position);
+        entity.name = name;
+        entity.transform.scale = scale;
+        entity.material.albedo = {albedo, 1.0f};
+        entity.material.roughness = 0.55f;
+    };
+    pillar("Orange Pillar", "Cylinder", {-2.6f, 1.0f, -1.2f}, {0.75f, 2.0f, 0.75f},
+           {0.85f, 0.45f, 0.20f});
+    pillar("Teal Cube", "Cube", {0.4f, 0.75f, -0.6f}, {1.5f, 1.5f, 1.5f},
+           {0.15f, 0.60f, 0.65f});
+    pillar("Violet Pillar", "Cylinder", {2.9f, 1.3f, -1.8f}, {0.65f, 2.6f, 0.65f},
+           {0.55f, 0.35f, 0.85f});
+    pillar("Gold Sphere", "Sphere", {-0.9f, 0.55f, 1.3f}, {1.1f, 1.1f, 1.1f},
+           {0.90f, 0.70f, 0.25f});
+    pillar("Green Cone", "Cone", {1.9f, 0.8f, 0.9f}, {1.1f, 1.6f, 1.1f},
+           {0.25f, 0.75f, 0.40f});
+
+    // A small instanced field in front: its casters join every shadow
+    // pass as one draw per pass, like the 4096-crate demo's field.
+    Entity& crates = scene.createPrimitive("Cube", {-3.4f, 0.35f, 2.2f});
+    crates.name = "Instanced Crates";
+    crates.material.albedo = {0.80f, 0.62f, 0.40f, 1.0f};
+    crates.material.roughness = 0.8f;
+    InstancingComponent field;
+    field.columns = 5;
+    field.rows = 2;
+    field.layers = 1;
+    field.spacing = 0.85f;
+    field.jitter = 0.06f;
+    field.scaleMin = 0.55f;
+    field.scaleMax = 0.75f;
+    field.rotationJitterDegrees = 25.0f;
+    field.castShadow = true;
+    crates.instancing = field;
+
+    const auto lampMarker = [&](const char* name, glm::vec3 position, glm::vec3 color) {
+        Entity& marker = scene.createPrimitive("Sphere", position);
+        marker.name = name;
+        marker.transform.scale = glm::vec3{0.30f};
+        marker.material.unlit = true; // unlit items never cast shadows
+        marker.material.albedo = {color, 1.0f};
+        marker.material.emissive = color;
+        marker.material.emissiveIntensity = 5.0f;
+    };
+
+    Light moon;
+    moon.type = LightType::Directional;
+    moon.color = {0.55f, 0.65f, 0.90f};
+    moon.intensity = 0.22f;
+    moon.direction = glm::normalize(glm::vec3{0.3f, -1.0f, 0.2f});
+    scene.createLight("Moonlight (no shadow)", moon, {0.0f, 9.0f, 0.0f});
+
+    Light spot;
+    spot.type = LightType::Spot;
+    spot.color = {1.0f, 0.72f, 0.42f};
+    spot.intensity = 260.0f;
+    spot.range = 30.0f;
+    spot.direction = glm::normalize(glm::vec3{3.6f, -5.6f, -3.2f});
+    spot.innerAngleDegrees = 24.0f;
+    spot.outerAngleDegrees = 38.0f;
+    spot.castShadow = true;
+    spot.shadowMapSize = 1024;
+    spot.shadowBias = 0.001f;
+    spot.shadowNormalBias = 0.03f;
+    spot.shadowFilterRadius = 1.5f;
+    scene.createLight("Warm Spot (shadow)", spot, {-4.2f, 6.2f, 2.6f});
+    lampMarker("Warm Spot Lamp", {-4.2f, 6.2f, 2.6f}, {1.0f, 0.72f, 0.42f});
+
+    Light spot2;
+    spot2.type = LightType::Spot;
+    spot2.color = {0.85f, 0.45f, 1.0f};
+    spot2.intensity = 150.0f;
+    spot2.range = 28.0f;
+    spot2.direction = glm::normalize(glm::vec3{-4.6f, -4.8f, 3.4f});
+    spot2.innerAngleDegrees = 20.0f;
+    spot2.outerAngleDegrees = 34.0f;
+    spot2.castShadow = true;
+    spot2.shadowMapSize = 1024;
+    spot2.shadowBias = 0.001f;
+    spot2.shadowNormalBias = 0.03f;
+    spot2.shadowFilterRadius = 1.5f;
+    scene.createLight("Violet Spot (shadow)", spot2, {4.6f, 5.4f, -3.0f});
+    lampMarker("Violet Spot Lamp", {4.6f, 5.4f, -3.0f}, {0.85f, 0.45f, 1.0f});
+
+    Light point;
+    point.type = LightType::Point;
+    point.color = {0.40f, 0.80f, 1.0f};
+    point.intensity = 70.0f;
+    point.range = 18.0f;
+    point.castShadow = true;
+    point.shadowMapSize = 512;
+    point.shadowBias = 0.002f;
+    point.shadowNormalBias = 0.04f;
+    point.shadowFilterRadius = 1.5f;
+    scene.createLight("Cyan Point (cube shadow)", point, {3.9f, 2.7f, 2.4f});
+    lampMarker("Cyan Point Lamp", {3.9f, 2.7f, 2.4f}, {0.40f, 0.80f, 1.0f});
+    return scene;
+}
+
+// Post demo: bright emissive orbs (bloom) over thin diagonal geometry
+// (MSAA edges). Compare --bloom off and --msaa 1 for the A/B shots.
+Scene makePostDemo() {
+    Scene scene;
+    scene.name = "Post: MSAA + Bloom";
+    scene.camera.transform.position = {0.0f, 2.2f, 7.5f};
+    scene.camera.lookAt({0.0f, 1.0f, 0.0f});
+    scene.environment.skyEnabled = true;
+    scene.environment.zenithColor = {0.015f, 0.03f, 0.09f};
+    scene.environment.horizonColor = {0.10f, 0.16f, 0.28f};
+    scene.environment.groundColor = {0.03f, 0.03f, 0.04f};
+    scene.environment.ambientIntensity = 0.25f;
+    scene.ambientLight = {0.02f, 0.022f, 0.03f};
+    scene.fogColor = {0.08f, 0.12f, 0.20f};
+    scene.fogDensity = 0.008f;
+    scene.post.toneMapping = ToneMapping::ACES;
+    scene.post.msaaSamples = 4;
+    scene.post.bloomEnabled = true;
+    scene.post.bloomThreshold = 0.9f;
+    scene.post.bloomSoftKnee = 0.6f;
+    scene.post.bloomIntensity = 0.65f;
+    scene.post.bloomRadius = 1.4f;
+
+    Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
+    ground.name = "Ground";
+    ground.transform.scale = {44.0f, 1.0f, 44.0f};
+    ground.material.albedo = {0.22f, 0.25f, 0.34f, 1.0f};
+    ground.material.roughness = 0.35f;
+    ground.material.metallic = 0.35f;
+
+    // Thin diagonal rails: long straight edges at glancing angles are
+    // where aliasing (and MSAA) is easiest to see.
+    for (int i = 0; i < 5; ++i) {
+        Entity& rail = scene.createPrimitive(
+            "Cube", {-3.2f + static_cast<float>(i) * 1.6f, 0.55f, -1.6f});
+        rail.name = "Diagonal Rail " + std::to_string(i + 1);
+        rail.transform.scale = {0.12f, 0.12f, 7.5f};
+        rail.transform.setEulerDegrees({0.0f, 24.0f, 0.0f});
+        rail.material.albedo = {0.85f, 0.88f, 0.95f, 1.0f};
+        rail.material.roughness = 0.25f;
+        rail.material.metallic = 0.8f;
+    }
+    // Emissive orbs at HDR intensities well past the bloom threshold.
+    const struct {
+        glm::vec3 position;
+        glm::vec3 color;
+        float intensity;
+    } orbs[] = {{{-2.8f, 1.5f, 0.4f}, {1.0f, 0.45f, 0.12f}, 3.5f},
+                {{-0.9f, 2.1f, -0.6f}, {0.25f, 0.75f, 1.0f}, 4.5f},
+                {{1.1f, 1.4f, 0.7f}, {0.55f, 1.0f, 0.45f}, 3.0f},
+                {{2.9f, 2.3f, -0.9f}, {1.0f, 0.35f, 0.85f}, 4.0f}};
+    for (const auto& orb : orbs) {
+        Entity& entity = scene.createPrimitive("Sphere", orb.position);
+        entity.name = "Emissive Orb";
+        entity.transform.scale = glm::vec3{0.9f};
+        entity.material.albedo = {orb.color * 0.25f, 1.0f};
+        entity.material.emissive = orb.color;
+        entity.material.emissiveIntensity = orb.intensity;
+        entity.material.roughness = 0.4f;
+    }
+    Entity& pedestal = scene.createPrimitive("Cylinder", {0.1f, 0.45f, 1.9f});
+    pedestal.name = "Pedestal";
+    pedestal.transform.scale = {1.5f, 0.9f, 1.5f};
+    pedestal.material.albedo = {0.55f, 0.58f, 0.68f, 1.0f};
+    pedestal.material.roughness = 0.5f;
+
+    Light sun;
+    sun.type = LightType::Directional;
+    sun.color = {0.85f, 0.90f, 1.0f};
+    sun.intensity = 1.0f;
+    sun.direction = glm::normalize(glm::vec3{0.45f, -1.0f, 0.30f});
+    sun.castShadow = true;
+    sun.shadowMapSize = 2048;
+    sun.shadowExtent = 9.0f;
+    sun.shadowBias = 0.0005f;
+    sun.shadowNormalBias = 0.03f;
+    sun.shadowFilterRadius = 1.5f;
+    scene.createLight("Sun", sun, {0.0f, 8.0f, 0.0f});
+    return scene;
+}
+
 class SandboxExperiment final : public Experiment {
 public:
     Application* app = nullptr;
@@ -873,6 +1108,7 @@ public:
     std::string screenshotAtStart;
     int screenshotAfterFrames = 0; // >0: capture on that frame instead
     bool autoPlay = false;         // --play: enter play mode immediately
+    int playCycles = 0;            // --play-cycles N: stress play/stop
     // Post override (4 cycles tone mapping, Shift+Left/Right exposure, or
     // --exposure/--tonemap). Applied over the scene's own post settings
     // only once the user touches it, so a loaded scene file keeps its
@@ -880,6 +1116,13 @@ public:
     bool postOverridden = false;
     ToneMapping toneMapping = ToneMapping::ACES;
     float exposure = 1.0f;
+    // A/B overrides (M10): --msaa/--bloom/--no-shadows, applied over
+    // the scene's authored settings every frame. Unlike the exposure
+    // override these survive reset(), so a screenshot comparison keeps
+    // its conditions.
+    std::optional<int> msaaOverride;
+    std::optional<bool> bloomOverride;
+    bool shadowsOff = false;
 
     SandboxExperiment() { editor.scene = &scene; }
 
@@ -986,6 +1229,12 @@ public:
                       stats.particleDrawCalls, stats.instancedDrawCalls,
                       stats.instancedInstances, stats.streamedBytes / 1024,
                       stats.dynamicUploads, stats.dynamicUploadCpuMs);
+            log::info("Stats M10: shadow lights {} ({} directional / {} spot / {} point), "
+                      "MSAA {}x, bloom {} ({}x{})",
+                      stats.shadowLights, stats.directionalShadowLights,
+                      stats.spotShadowLights, stats.pointShadowLights, stats.msaaSamples,
+                      stats.bloomEnabled ? "on" : "off", stats.bloomWidth,
+                      stats.bloomHeight);
         }
 
         // --- selection and gizmos ----------------------------------------
@@ -1047,6 +1296,20 @@ public:
             (void)editor.play();
             autoPlay = false;
         }
+        // --play-cycles N (M10 stress): toggle play/stop every 30
+        // frames for N full cycles. Each cycle snapshots the authored
+        // scene, builds physics/dynamic meshes/particle systems from
+        // it, then discards the snapshot -- exactly the lifetime churn
+        // validation and leak checks want to see repeated.
+        if (playCycles > 0 && ++playCycleFrames_ >= 30) {
+            playCycleFrames_ = 0;
+            if (editor.runtime == RuntimeState::Editing) {
+                (void)editor.play();
+            } else {
+                (void)editor.stop();
+                if (--playCycles == 0) log::info("Play cycles complete");
+            }
+        }
         ++frameCount_;
         if (app && (frameCount_ == 90 || frameCount_ % 600 == 0)) {
             const RenderStats stats = app->renderStats();
@@ -1083,6 +1346,11 @@ public:
         if (postOverridden) {
             frame.post.toneMapping = toneMapping;
             frame.post.exposure = exposure;
+        }
+        if (msaaOverride) frame.post.msaaSamples = *msaaOverride;
+        if (bloomOverride) frame.post.bloomEnabled = *bloomOverride;
+        if (shadowsOff) {
+            for (Light& light : frame.lights) light.castShadow = false;
         }
         if (!editor.showGrid) {
             std::erase_if(frame.items, [](const DrawItem& item) {
@@ -1128,6 +1396,7 @@ private:
     double elapsed_ = 0.0;      // particle clock (seconds)
     float lastFrameSeconds_ = 0.0f;
     int frameCount_ = 0;
+    int playCycleFrames_ = 0;
     bool wasLooking_ = false;
     bool wasLeftDown_ = false;
     bool dragging_ = false;
@@ -1137,20 +1406,71 @@ private:
 
 } // namespace
 
+namespace {
+
+void printSandboxHelp() {
+    std::fputs(
+        "Nebula sandbox -- demo scene + keyboard/mouse editor front-end\n"
+        "\n"
+        "Usage: nebula_sandbox [options]\n"
+        "\n"
+        "Options:\n"
+        "  --help, -h              print this help and exit (code 0)\n"
+        "  --frames N              run N frames and exit (smoke test; exit 2 if\n"
+        "                          validation reported errors)\n"
+        "  --screenshot PATH.ppm   save a frame as a PPM image\n"
+        "  --screenshot-after N    capture the screenshot on frame N\n"
+        "  --scene PATH.nebula     load a scene file instead of the demo\n"
+        "  --model PATH.gltf|.glb  import a model into the scene at the origin\n"
+        "  --play                  enter play mode immediately (physics runs)\n"
+        "  --play-cycles N         stress: N play/stop cycles, 30 frames each way\n"
+        "  --physics-demo NAME     orbit | figure-eight | fountain | pile |\n"
+        "                          chain | cloth | soft | stack\n"
+        "  --particles-demo NAME   fountain | galaxy | fireworks (GPU compute)\n"
+        "  --particles-count N     particle capacity / N-body body count\n"
+        "                          (default 120000; N-body default 16384)\n"
+        "  --instancing-demo       4096 instanced crates, one draw call\n"
+        "  --nbody-demo            GPU N-body galaxy (bodies via --particles-count)\n"
+        "  --shadow-demo           spot + point shadow stage (M10)\n"
+        "  --post-demo             MSAA edges + bloom orbs (M10)\n"
+        "  --no-shadows            disable every light's castShadow (A/B shots)\n"
+        "  --msaa 1|2|4|8          override MSAA samples (default 4, GPU-clamped)\n"
+        "  --bloom on|off          override bloom (default on)\n"
+        "  --exposure X            override exposure (tone-mapping input scale)\n"
+        "  --tonemap MODE          aces | reinhard | none\n"
+        "  --validation            force the Vulkan validation layer on\n"
+        "  --no-validation         force it off (default: on in Debug builds;\n"
+        "                          NEBULA_VALIDATION=1|0 also works)\n"
+        "\n"
+        "In-app keys are logged at startup. See README.md and docs/tutorial/.\n",
+        stdout);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
-    // Declared outside the try block: validation errors during shutdown count too.
-    std::atomic<std::uint32_t> validationErrors{0};
+    // Declared outside the try block: validation messages during
+    // shutdown count too.
+    ValidationMessageCounts validationMessages;
+    bool validationEnabled = false;
     try {
         ApplicationConfig config;
-        config.renderer.validationErrors = &validationErrors;
+        config.renderer.validationMessages = &validationMessages;
+        std::optional<bool> validationChoice;
         std::string scenePath;
         std::string modelPath;
         std::string physicsDemo;
         std::string particlesDemo;
         bool instancingDemo = false;
         bool nbodyDemo = false;
+        bool shadowDemo = false;
+        bool postDemo = false;
+        bool shadowsOff = false;
+        std::optional<int> msaaOverride;
+        std::optional<bool> bloomOverride;
         std::uint32_t particleCount = 120000;
         bool autoPlay = false;
+        int playCycles = 0;
         int screenshotAfter = 0;
         std::string screenshotPath;
         bool postOverridden = false;
@@ -1168,10 +1488,27 @@ int main(int argc, char** argv) {
         // --particles-count N  particle capacity for the demo (default 120000)
         // --instancing-demo  4096 instanced crates, one draw call (M9)
         // --nbody-demo    GPU N-body galaxy (bodies via --particles-count)
+        // --shadow-demo   spot + point shadow stage (M10)
+        // --post-demo     MSAA edges + bloom orbs (M10)
+        // --no-shadows    disable every light's castShadow (A/B shots)
+        // --msaa N        override MSAA samples: 1 | 2 | 4 | 8
+        // --bloom M       override bloom: on | off
+        // --validation    force the Vulkan validation layer on (also
+        //                 NEBULA_VALIDATION=1; default: on in Debug)
+        // --no-validation force it off
         // --play          enter play mode immediately (physics runs)
+        // --play-cycles N stress: N play/stop cycles, 30 frames each way
         // --screenshot-after N  capture the screenshot on frame N
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
+            if (argument == "--help" || argument == "-h") {
+                printSandboxHelp();
+                return 0;
+            }
+            if (argument == "--validation" || argument == "--no-validation") {
+                validationChoice = argument == "--validation";
+                continue;
+            }
             if (argument == "--play") {
                 autoPlay = true;
                 continue;
@@ -1182,6 +1519,18 @@ int main(int argc, char** argv) {
             }
             if (argument == "--nbody-demo") {
                 nbodyDemo = true;
+                continue;
+            }
+            if (argument == "--shadow-demo") {
+                shadowDemo = true;
+                continue;
+            }
+            if (argument == "--post-demo") {
+                postDemo = true;
+                continue;
+            }
+            if (argument == "--no-shadows") {
+                shadowsOff = true;
                 continue;
             }
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
@@ -1210,6 +1559,11 @@ int main(int argc, char** argv) {
                                      particleCount)
                              .ec == std::errc{} &&
                      particleCount > 0;
+            } else if (argument == "--play-cycles") {
+                ok = std::from_chars(value.data(), value.data() + value.size(),
+                                     playCycles)
+                             .ec == std::errc{} &&
+                     playCycles > 0;
             } else if (argument == "--screenshot-after") {
                 ok = std::from_chars(value.data(), value.data() + value.size(),
                                      screenshotAfter)
@@ -1218,6 +1572,16 @@ int main(int argc, char** argv) {
                 ok = std::from_chars(value.data(), value.data() + value.size(), exposure).ec ==
                      std::errc{};
                 postOverridden = ok;
+            } else if (argument == "--msaa") {
+                int samples = 0;
+                ok = std::from_chars(value.data(), value.data() + value.size(), samples)
+                             .ec == std::errc{} &&
+                     (samples == 1 || samples == 2 || samples == 4 || samples == 8);
+                if (ok) msaaOverride = samples;
+            } else if (argument == "--bloom") {
+                if (value == "on") bloomOverride = true;
+                else if (value == "off") bloomOverride = false;
+                else ok = false;
             } else if (argument == "--tonemap") {
                 if (value == "aces") toneMapping = ToneMapping::ACES;
                 else if (value == "reinhard") toneMapping = ToneMapping::Reinhard;
@@ -1233,13 +1597,19 @@ int main(int argc, char** argv) {
                            "[--exposure X] [--tonemap aces|reinhard|none] "
                            "[--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack] "
                            "[--particles-demo fountain|galaxy|fireworks] [--particles-count N] "
-                           "[--instancing-demo] [--nbody-demo] [--play] [--screenshot-after N]\n",
+                           "[--instancing-demo] [--nbody-demo] [--shadow-demo] "
+                           "[--post-demo] [--no-shadows] [--msaa 1|2|4|8] "
+                           "[--bloom on|off] [--play] [--screenshot-after N] "
+                           "[--validation|--no-validation] [--play-cycles N]\n",
                            stderr);
                 return 1;
             }
             ++i;
         }
 
+        config.renderer.validation = resolveValidation(
+            validationChoice, validationFromEnvironment(), config.renderer.validation);
+        validationEnabled = config.renderer.validation;
         {
             Application application{config};
             SandboxExperiment experiment;
@@ -1248,7 +1618,11 @@ int main(int argc, char** argv) {
             experiment.postOverridden = postOverridden;
             experiment.toneMapping = toneMapping;
             experiment.exposure = exposure;
-            experiment.autoPlay = autoPlay;
+            experiment.msaaOverride = msaaOverride;
+            experiment.bloomOverride = bloomOverride;
+            experiment.shadowsOff = shadowsOff;
+            experiment.autoPlay = autoPlay || playCycles > 0;
+            experiment.playCycles = playCycles;
             experiment.screenshotAfterFrames = screenshotAfter;
             if (!physicsDemo.empty()) {
                 experiment.scene = physicsDemo == "orbit"         ? makeOrbitDemo()
@@ -1291,6 +1665,20 @@ int main(int argc, char** argv) {
                           "gravity; H for stats)",
                           experiment.scene.size(), bodies);
             }
+            if (shadowDemo) {
+                experiment.scene = makeShadowDemo();
+                experiment.editor.scene = &experiment.scene;
+                log::info("Shadow demo: {} entities (2 spot + 1 point shadow lights; "
+                          "--no-shadows for the A/B)",
+                          experiment.scene.size());
+            }
+            if (postDemo) {
+                experiment.scene = makePostDemo();
+                experiment.editor.scene = &experiment.scene;
+                log::info("Post demo: {} entities (MSAA + bloom; --msaa 1 / "
+                          "--bloom off for the A/B)",
+                          experiment.scene.size());
+            }
             if (!scenePath.empty()) {
                 experiment.scene = loadScene(scenePath);
                 experiment.editor.scene = &experiment.scene;
@@ -1322,10 +1710,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (const auto count = validationErrors.load(); count != 0) {
-        log::error("{} Vulkan validation error(s)", count);
-        return 2;
+    if (validationEnabled || validationMessages.errors.load() != 0 ||
+        validationMessages.warnings.load() != 0) {
+        log::info("Validation summary: {} error(s), {} warning(s)",
+                  validationMessages.errors.load(), validationMessages.warnings.load());
     }
+    if (validationMessages.errors.load() != 0) return 2;
     log::info("Clean shutdown");
     return 0;
 }

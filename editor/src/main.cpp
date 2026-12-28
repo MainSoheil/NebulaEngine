@@ -21,6 +21,7 @@
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Renderer.hpp"
 #include "nebula/renderer/Texture.hpp"
+#include "nebula/renderer/Validation.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
 
@@ -2133,11 +2134,12 @@ private:
                     instantEdit(castShadow ? "Enable Cast Shadow" : "Disable Cast Shadow",
                                 [&] { applyLight([&](Light& l) { l.castShadow = castShadow; }); });
                 }
-                tooltip("Directional lights render a shadow map (M5). Point and spot "
-                        "shadow maps are deferred: the flag is stored for them but "
-                        "has no effect yet.");
-                if (light.type == LightType::Directional) {
-                    // Shadow-map tuning. Shown for directional lights whether
+                tooltip("Shadow-casting lights render depth maps (directional M5, "
+                        "spot + point cube M10). Caps per frame: 1 directional, "
+                        "4 spot, 2 point -- the first casters in scene order win "
+                        "the slots, later ones are lit but unshadowed.");
+                {
+                    // Shadow-map tuning for every light type, shown whether
                     // or not casting is on, so settings can be prepared first;
                     // they take effect when Cast Shadow is enabled.
                     const std::string mapPreview =
@@ -2155,6 +2157,7 @@ private:
                     }
                     tooltip("Shadow map resolution. Larger is sharper and costs more "
                             "GPU time and memory.");
+                    if (light.type == LightType::Directional) {
                     dragFloatField("Shadow Extent (m)", light.shadowExtent, 0.1f, 0.0f, 500.0f,
                                    "Edit Shadow Extent", [&](float value) {
                                        applyLight(
@@ -2165,6 +2168,13 @@ private:
                     else
                         ImGui::TextDisabled("Ortho half-extent around the scene centre; "
                                             "smaller is sharper, outside is unshadowed.");
+                    } else {
+                        ImGui::TextDisabled(light.type == LightType::Spot
+                                                ? "Spot shadow camera follows position, "
+                                                  "direction, cone and range."
+                                                : "Point shadow is a six-face cube map "
+                                                  "following position and range.");
+                    }
                     // Bias values are far below the %.3f the shared field
                     // helpers print, so these two drags spell out their
                     // format. Same transaction pattern as dragFloatField.
@@ -2196,9 +2206,6 @@ private:
                                 });
                     tooltip("PCF softening radius in shadow-map texels. 0 is a hard "
                             "edge; larger is softer and blurrier.");
-                } else if (light.castShadow) {
-                    ImGui::TextDisabled("Point/spot shadow maps are deferred; only "
-                                        "directional lights cast shadows for now.");
                 }
                 if (ImGui::SmallButton("Remove Light")) {
                     instantEdit("Remove Light", [&] { editor_.setLight(id, std::nullopt); });
@@ -3426,6 +3433,64 @@ private:
                         scene_.post.exposure = value;
                         editor_.noteMutation();
                     });
+        // MSAA + bloom (M10). Changing MSAA recreates the scene
+        // pipelines (a brief hitch, like a resize); the profiler shows
+        // the sample count actually used after GPU clamping.
+        {
+            const std::string msaaPreview =
+                scene_.post.msaaSamples <= 1
+                    ? "Off"
+                    : std::format("{}x", scene_.post.msaaSamples);
+            if (ImGui::BeginCombo("MSAA", msaaPreview.c_str())) {
+                for (const int samples : {1, 2, 4, 8}) {
+                    const std::string label =
+                        samples == 1 ? "Off" : std::format("{}x", samples);
+                    if (ImGui::Selectable(label.c_str(),
+                                          scene_.post.msaaSamples == samples)) {
+                        instantEdit("Change MSAA", [&] {
+                            scene_.post.msaaSamples = samples;
+                            editor_.noteMutation();
+                        });
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            tooltip("Multisampled HDR scene pass, resolved before bloom and "
+                    "tone mapping. Clamped to what the GPU supports; the "
+                    "profiler reports the count actually used.");
+            bool bloomEnabled = scene_.post.bloomEnabled;
+            if (ImGui::Checkbox("Bloom", &bloomEnabled)) {
+                instantEdit(bloomEnabled ? "Enable Bloom" : "Disable Bloom", [&] {
+                    scene_.post.bloomEnabled = bloomEnabled;
+                    editor_.noteMutation();
+                });
+            }
+            tooltip("Bright-pass + blur glow composited before tone mapping. "
+                    "The threshold is in post-exposure units, so raising "
+                    "exposure blooms more.");
+            ImGui::BeginDisabled(!scene_.post.bloomEnabled);
+            sliderField("Bloom Threshold", scene_.post.bloomThreshold, 0.0f, 4.0f,
+                        "Edit Bloom Threshold", [&](float value) {
+                            scene_.post.bloomThreshold = value;
+                            editor_.noteMutation();
+                        });
+            sliderField("Bloom Soft Knee", scene_.post.bloomSoftKnee, 0.0f, 1.0f,
+                        "Edit Bloom Soft Knee", [&](float value) {
+                            scene_.post.bloomSoftKnee = value;
+                            editor_.noteMutation();
+                        });
+            sliderField("Bloom Intensity", scene_.post.bloomIntensity, 0.0f, 2.0f,
+                        "Edit Bloom Intensity", [&](float value) {
+                            scene_.post.bloomIntensity = value;
+                            editor_.noteMutation();
+                        });
+            sliderField("Bloom Radius", scene_.post.bloomRadius, 0.25f, 4.0f,
+                        "Edit Bloom Radius", [&](float value) {
+                            scene_.post.bloomRadius = value;
+                            editor_.noteMutation();
+                        });
+            ImGui::EndDisabled();
+        }
 
         // Physics (M7): world settings for Play mode. Direct writes +
         // noteMutation like the sections above, so undo covers them.
@@ -3856,11 +3921,18 @@ private:
                     toneMappingName(scene_.post.toneMapping),
                     static_cast<double>(scene_.post.exposure));
         if (stats.shadowMapSize > 0)
-            ImGui::Text("Shadow pass: %u draws, %u triangles, map %u x %u",
+            ImGui::Text("Shadow passes: %u draws, %u triangles, largest map %u x %u, "
+                        "lights %u (%u dir / %u spot / %u point)",
                         stats.shadowDrawCalls, stats.shadowTriangles, stats.shadowMapSize,
-                        stats.shadowMapSize);
+                        stats.shadowMapSize, stats.shadowLights,
+                        stats.directionalShadowLights, stats.spotShadowLights,
+                        stats.pointShadowLights);
         else
-            ImGui::TextDisabled("Shadow pass: none (no shadow-casting directional light)");
+            ImGui::TextDisabled("Shadow passes: none (no shadow-casting light)");
+        ImGui::Text("MSAA %ux   bloom %s", stats.msaaSamples,
+                    stats.bloomEnabled ? "on" : "off");
+        if (stats.bloomEnabled)
+            ImGui::SameLine(), ImGui::Text("(%u x %u)", stats.bloomWidth, stats.bloomHeight);
         if (stats.computeSupported) {
             if (stats.gpuComputeTimeAvailable)
                 ImGui::Text("GPU compute %.3f ms (particle simulation)",
@@ -4038,19 +4110,58 @@ private:
 
 } // namespace
 
+namespace {
+
+void printEditorHelp() {
+    std::fputs(
+        "Nebula editor -- Dear ImGui visual editor\n"
+        "\n"
+        "Usage: nebula_editor [options]\n"
+        "\n"
+        "Options:\n"
+        "  --help, -h              print this help and exit (code 0)\n"
+        "  --frames N              run N frames and exit (smoke test; exit 2 if\n"
+        "                          validation reported errors)\n"
+        "  --screenshot PATH.ppm   save an editor frame near the end as PPM\n"
+        "  --scene PATH.nebula     load a scene file instead of examples/demo.nebula\n"
+        "  --validation            force the Vulkan validation layer on\n"
+        "  --no-validation         force it off (default: on in Debug builds;\n"
+        "                          NEBULA_VALIDATION=1|0 also works)\n"
+        "\n"
+        "Note: there are no native file dialogs yet -- scene/model/texture\n"
+        "paths are text fields in the toolbar and Assets panel.\n",
+        stdout);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
-    // Declared outside the try block: validation errors during shutdown count too.
-    std::atomic<std::uint32_t> validationErrors{0};
+    // Declared outside the try block: validation messages during
+    // shutdown count too.
+    ValidationMessageCounts validationMessages;
+    bool validationEnabled = false;
     try {
         int maxFrames = 0;
+        std::optional<bool> validationChoice;
         std::string scenePath;
         std::string screenshotPath;
 
         // --frames N      run N frames and exit (smoke test)
         // --screenshot P  save the editor frame near the end as a PPM image
         // --scene P       load a .nebula scene file instead of the demo
+        // --validation    force the Vulkan validation layer on (also
+        //                 NEBULA_VALIDATION=1; default: on in Debug)
+        // --no-validation force it off
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
+            if (argument == "--help" || argument == "-h") {
+                printEditorHelp();
+                return 0;
+            }
+            if (argument == "--validation" || argument == "--no-validation") {
+                validationChoice = argument == "--validation";
+                continue;
+            }
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
             bool ok = !value.empty();
             if (argument == "--frames") {
@@ -4066,7 +4177,7 @@ int main(int argc, char** argv) {
             }
             if (!ok) {
                 std::fputs("Usage: nebula_editor [--frames N] [--screenshot path.ppm] "
-                           "[--scene path.nebula]\n",
+                           "[--scene path.nebula] [--validation|--no-validation]\n",
                            stderr);
                 return 1;
             }
@@ -4076,7 +4187,10 @@ int main(int argc, char** argv) {
         {
             Window window{WindowConfig{"Nebula Editor", 1600, 900}};
             RendererConfig rendererConfig;
-            rendererConfig.validationErrors = &validationErrors;
+            rendererConfig.validationMessages = &validationMessages;
+            rendererConfig.validation = resolveValidation(
+                validationChoice, validationFromEnvironment(), rendererConfig.validation);
+            validationEnabled = rendererConfig.validation;
             Renderer renderer{window, rendererConfig};
             EditorUi ui{window, renderer};
             EditorApp app{window, renderer, ui};
@@ -4112,10 +4226,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (const auto count = validationErrors.load(); count != 0) {
-        log::error("{} Vulkan validation error(s)", count);
-        return 2;
+    if (validationEnabled || validationMessages.errors.load() != 0 ||
+        validationMessages.warnings.load() != 0) {
+        log::info("Validation summary: {} error(s), {} warning(s)",
+                  validationMessages.errors.load(), validationMessages.warnings.load());
     }
+    if (validationMessages.errors.load() != 0) return 2;
     log::info("Clean shutdown");
     return 0;
 }

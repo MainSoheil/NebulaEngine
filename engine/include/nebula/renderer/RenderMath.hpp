@@ -1,6 +1,7 @@
 #pragma once
 
-// Pure rendering mathematics for M5: directional shadow camera fitting,
+// Pure rendering mathematics: shadow camera fitting (directional M5,
+// spot/point M10), shadow slot selection, MSAA/bloom config maths,
 // tone mapping, and the analytic sky with its spherical-harmonic ambient.
 //
 // No Vulkan, SDL or ImGui types, and no state: everything here is a function
@@ -18,17 +19,21 @@
 //    camera (see Camera::projectionMatrix).
 
 #include "nebula/renderer/Environment.hpp"
+#include "nebula/renderer/Light.hpp"
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/mat4x4.hpp>
+#include <glm/trigonometric.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <numbers>
+#include <span>
 
 namespace nebula::renderMath {
 
@@ -155,6 +160,266 @@ fitDirectionalShadowCamera(glm::vec3 lightDirection, glm::vec3 boundsMin,
 // do not mix the two. The GLSL sampling code mirrors this function.
 [[nodiscard]] inline glm::vec3 clipToShadowUv(glm::vec3 ndc) {
     return {0.5f + 0.5f * ndc.x, 0.5f - 0.5f * ndc.y, ndc.z};
+}
+
+
+// ---------------------------------------------------------------------------
+// Spot + point shadow cameras (M10)
+// ---------------------------------------------------------------------------
+
+// View matrix for a shadow camera at `eye` looking along `forward` with
+// the given up hint, using the same basis convention as the directional
+// fit above (right = forward x upHint, up = right x forward, so
+// right x up = -forward: a proper right-handed camera, no mirroring).
+// A zero forward falls back to straight down; a hint parallel to the
+// forward falls back to a Z hint, deterministically.
+[[nodiscard]] inline glm::mat4 shadowViewMatrix(glm::vec3 eye, glm::vec3 forward,
+                                                glm::vec3 upHint) {
+    const float length = glm::length(forward);
+    forward = length > 1e-6f ? forward / length : glm::vec3{0.0f, -1.0f, 0.0f};
+    glm::vec3 hint = upHint;
+    if (std::abs(glm::dot(forward, glm::normalize(hint))) > 0.99f)
+        hint = std::abs(forward.y) > 0.99f ? glm::vec3{0.0f, 0.0f, 1.0f}
+                                           : glm::vec3{0.0f, 1.0f, 0.0f};
+    const glm::vec3 right = glm::normalize(glm::cross(forward, hint));
+    const glm::vec3 up = glm::cross(right, forward);
+    return glm::mat4{glm::vec4{right.x, up.x, -forward.x, 0.0f},
+                     glm::vec4{right.y, up.y, -forward.y, 0.0f},
+                     glm::vec4{right.z, up.z, -forward.z, 0.0f},
+                     glm::vec4{-glm::dot(right, eye), -glm::dot(up, eye),
+                               glm::dot(forward, eye), 1.0f}};
+}
+
+// Perspective projection for shadow cameras: square aspect, Vulkan clip
+// depth [0, 1], NO Y-flip (the negative viewport height flips, exactly
+// as for the main and directional shadow cameras). Built by hand like
+// the ortho fit so the depth range never depends on GLM defines.
+// A point at distance d along the forward axis lands at depth
+// pointShadowDepth(d, near, far) below.
+[[nodiscard]] inline glm::mat4 shadowPerspectiveProjection(float fovYRadians,
+                                                           float nearPlane,
+                                                           float farPlane) {
+    const float f = 1.0f / std::tan(fovYRadians * 0.5f);
+    const float a = farPlane / (nearPlane - farPlane); // negative
+    glm::mat4 projection{0.0f};
+    projection[0][0] = f;
+    projection[1][1] = f;
+    projection[2][2] = a;
+    projection[3][2] = a * nearPlane;
+    projection[2][3] = -1.0f;
+    return projection;
+}
+
+// Depth a point at view-depth `distance` from a perspective shadow
+// camera stores, in [0, 1]: 0 at the near plane, 1 at the far plane,
+// heavily non-linear in between (most precision near the light, which
+// is where shadow acne would otherwise bite). The mesh shader mirrors
+// this to compare a receiver against the stored cube depth, feeding it
+// the major-axis component of light->receiver (planar face depth), NOT
+// the radial distance: cube faces store planar depth, and comparing
+// radial receiver depth against it shadows everything off-axis.
+[[nodiscard]] inline float pointShadowDepth(float distance, float nearPlane,
+                                            float farPlane) {
+    const float d = std::max(distance, 1e-6f);
+    return farPlane * (d - nearPlane) / ((farPlane - nearPlane) * d);
+}
+
+// Near/far for a point/spot shadow camera from the light's range: far
+// is the range (attenuation is zero beyond it, so shadowing there is
+// moot), near is a small fraction of it, clamped so a huge range does
+// not push the near plane metres out (casters closer than near would
+// be clipped and leak light) and a tiny range still yields near < far.
+inline void shadowNearFar(float range, float& nearPlane, float& farPlane) {
+    farPlane = std::max(range, 0.2f);
+    nearPlane = std::clamp(farPlane * 0.01f, 0.02f, 0.25f);
+    nearPlane = std::min(nearPlane, farPlane * 0.5f);
+}
+
+struct SpotShadowCamera {
+    glm::mat4 view{1.0f};
+    glm::mat4 projection{1.0f};
+    glm::mat4 viewProjection{1.0f};
+    float nearPlane = 0.0f;
+    float farPlane = 0.0f;
+    float fovYDegrees = 0.0f; // after clamping, see below
+};
+
+// A perspective camera at the spot light, looking along its direction,
+// with a field of view covering the outer cone. The outer angle is
+// clamped to [0.5, 85] degrees for the shadow camera: a cone wider
+// than that needs a >170 degree frustum, which a single perspective
+// map cannot represent usefully (texel density collapses at the rim);
+// the light itself still illuminates the full authored cone, only its
+// shadow coverage stops at 85 degrees. Sampling mirrors the
+// directional path (clipToShadowUv, negative viewport).
+[[nodiscard]] inline SpotShadowCamera fitSpotShadowCamera(glm::vec3 position,
+                                                          glm::vec3 direction,
+                                                          float outerAngleDegrees,
+                                                          float range) {
+    SpotShadowCamera camera;
+    const float outer = std::clamp(outerAngleDegrees, 0.5f, 85.0f);
+    camera.fovYDegrees = outer * 2.0f;
+    shadowNearFar(range, camera.nearPlane, camera.farPlane);
+    const glm::vec3 forward = glm::length(direction) > 1e-6f
+                                  ? glm::normalize(direction)
+                                  : glm::vec3{0.0f, -1.0f, 0.0f};
+    const glm::vec3 upHint = std::abs(forward.y) > 0.99f
+                                 ? glm::vec3{0.0f, 0.0f, 1.0f}
+                                 : glm::vec3{0.0f, 1.0f, 0.0f};
+    camera.view = shadowViewMatrix(position, forward, upHint);
+    camera.projection = shadowPerspectiveProjection(
+        glm::radians(camera.fovYDegrees), camera.nearPlane, camera.farPlane);
+    camera.viewProjection = camera.projection * camera.view;
+    return camera;
+}
+
+// Cube shadow camera for a point light: six 90-degree faces in Vulkan
+// cube-layer order (+X, -X, +Y, -Y, +Z, -Z). The up hints are the ones
+// that make each rendered face line up with samplerCube direction
+// lookup under Nebula's negative-viewport convention (derived from the
+// cube-map texcoord table; the unit tests pin the centre and edge
+// directions of every face). Dual-paraboloid was rejected: it needs a
+// custom depth encoding + vertex warping, distorts texel density at
+// the rim, and still needs two passes -- the cube is six ordinary
+// depth passes reusing the directional/spot pipeline unchanged, and
+// hardware cube sampling handles face selection. See ADR 0011.
+struct PointShadowCamera {
+    std::array<glm::mat4, 6> viewProjection{};
+    float nearPlane = 0.0f;
+    float farPlane = 0.0f;
+};
+
+[[nodiscard]] inline glm::vec3 pointShadowFaceDirection(int face) {
+    switch (face) {
+    case 0: return {1.0f, 0.0f, 0.0f};
+    case 1: return {-1.0f, 0.0f, 0.0f};
+    case 2: return {0.0f, 1.0f, 0.0f};
+    case 3: return {0.0f, -1.0f, 0.0f};
+    case 4: return {0.0f, 0.0f, 1.0f};
+    default: return {0.0f, 0.0f, -1.0f};
+    }
+}
+
+[[nodiscard]] inline glm::vec3 pointShadowFaceUp(int face) {
+    switch (face) {
+    case 2: return {0.0f, 0.0f, 1.0f};
+    case 3: return {0.0f, 0.0f, -1.0f};
+    default: return {0.0f, -1.0f, 0.0f};
+    }
+}
+
+[[nodiscard]] inline PointShadowCamera fitPointShadowCamera(glm::vec3 position,
+                                                            float range) {
+    PointShadowCamera camera;
+    shadowNearFar(range, camera.nearPlane, camera.farPlane);
+    const glm::mat4 projection = shadowPerspectiveProjection(
+        glm::radians(90.0f), camera.nearPlane, camera.farPlane);
+    for (int face = 0; face < 6; ++face) {
+        camera.viewProjection[static_cast<std::size_t>(face)] =
+            projection * shadowViewMatrix(position, pointShadowFaceDirection(face),
+                                          pointShadowFaceUp(face));
+    }
+    return camera;
+}
+
+// Which shadow slot each light gets. Codes (mirrored by mesh.frag):
+//   0 = unshadowed, 1 = the directional map,
+//   2..5 = spot slots 0..3, 6..7 = point slots 0..1.
+// Selection is first-come in light order per type, capped by the
+// kMax*ShadowLights constants in Light.hpp; `dropped` counts casters
+// that lost the race so the renderer can warn once with a number.
+struct ShadowSlotAssignment {
+    std::array<int, 8> code{}; // per light index, first 8 lights
+    int directional = 0;
+    int spot = 0;
+    int point = 0;
+    int dropped = 0;
+};
+
+[[nodiscard]] inline ShadowSlotAssignment
+assignShadowSlots(std::span<const Light> lights) {
+    ShadowSlotAssignment assignment;
+    assignment.code.fill(0);
+    const std::size_t count = std::min<std::size_t>(lights.size(), 8);
+    for (std::size_t i = 0; i < count; ++i) {
+        const Light& light = lights[i];
+        if (!light.castShadow) continue;
+        switch (light.type) {
+        case LightType::Directional:
+            if (assignment.directional < kMaxDirectionalShadowLights) {
+                assignment.code[i] = 1;
+                ++assignment.directional;
+            } else {
+                ++assignment.dropped;
+            }
+            break;
+        case LightType::Spot:
+            if (assignment.spot < kMaxSpotShadowLights) {
+                assignment.code[i] = 2 + assignment.spot;
+                ++assignment.spot;
+            } else {
+                ++assignment.dropped;
+            }
+            break;
+        case LightType::Point:
+            if (assignment.point < kMaxPointShadowLights) {
+                assignment.code[i] = 6 + assignment.point;
+                ++assignment.point;
+            } else {
+                ++assignment.dropped;
+            }
+            break;
+        }
+    }
+    return assignment;
+}
+
+// ---------------------------------------------------------------------------
+// MSAA + bloom config maths (M10)
+// ---------------------------------------------------------------------------
+
+// Highest sample count in `supportedMask` (bit s set = s samples
+// supported, e.g. (1<<1)|(1<<2)|(1<<4)) that does not exceed the
+// requested count after PostSettings::sanitized() normalisation.
+// Always at least 1: MSAA off is the universal fallback, never an
+// error. The renderer builds the mask from queried device limits and
+// image-format properties; this function is the pure clamp, tested
+// without a GPU.
+[[nodiscard]] inline int clampMsaaSamples(int requested, std::uint32_t supportedMask) {
+    int wanted = 1;
+    while (wanted * 2 <= std::min(requested, 8)) wanted *= 2;
+    for (int samples = wanted; samples >= 1; samples /= 2) {
+        if (supportedMask & (1u << static_cast<unsigned>(samples))) return samples;
+    }
+    return 1;
+}
+
+// Bloom bright-pass weight for a post-exposure luminance: 0 below
+// threshold - knee, 1 above threshold + knee, smoothstep between,
+// where knee = threshold * softKnee (the classic soft-threshold from
+// Unity's bloom, also used by three.js UnrealBloomPass). A zero
+// threshold blooms everything (weight 1 for any positive luminance);
+// the shader mirrors this exactly.
+[[nodiscard]] inline float bloomWeight(float luminance, float threshold,
+                                       float softKnee) {
+    const float knee = std::max(threshold * std::clamp(softKnee, 0.0f, 1.0f), 1e-5f);
+    const float x = std::clamp((luminance - threshold + knee) / (2.0f * knee),
+                               0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+// What the bright pass writes for one HDR pixel: exposure-scaled
+// colour times the soft-threshold weight of its luminance (Rec. 709
+// weights, the same the shader uses). Exposure is applied here, before
+// the threshold, which is what makes the threshold exposure-aware:
+// doubling exposure doubles every luminance the threshold sees.
+[[nodiscard]] inline glm::vec3 bloomContribution(glm::vec3 hdrColor, float exposure,
+                                                 float threshold, float softKnee) {
+    const glm::vec3 exposed = glm::max(hdrColor, glm::vec3{0.0f}) *
+                              std::max(exposure, 0.0f);
+    const float luminance =
+        glm::dot(exposed, glm::vec3{0.2126f, 0.7152f, 0.0722f});
+    return exposed * bloomWeight(luminance, threshold, softKnee);
 }
 
 // ---------------------------------------------------------------------------

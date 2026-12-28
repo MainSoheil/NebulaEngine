@@ -1,7 +1,8 @@
 #version 450
 // Nebula mesh fragment shader: a compact physically based lighting model
 // (GGX specular + Lambert diffuse, the same family as glTF's PBR) with up to
-// 8 directional/point/spot lights, one directional shadow map with PCF, and
+// 8 directional/point/spot lights, shadow maps with PCF (1 directional,
+// up to 4 spot, up to 2 point cube maps; M10), and
 // image-based ambient from the analytic sky (M5). Alpha-mask discard and
 // double-sided back-face normal flipping arrived with model import (M6).
 // Everything is linear HDR; the tone-mapping pass (tonemap.frag) forms the
@@ -35,6 +36,12 @@ layout(set = 0, binding = 0) uniform Frame {
     vec4 sunColor;       // rgb = sun colour, w = sun intensity
     vec4 skySh[4];       // L0+L1 SH of sky radiance (rgb per coeff)
     vec4 postParams;     // x = exposure, y = output is sRGB-encoded by HW
+    mat4 spotShadowViewProjection[4]; // per spot shadow slot (M10)
+    vec4 spotShadowParams[4];  // x bias, y normal bias, z PCF radius, w 1/size
+    vec4 pointShadowParams[2]; // same, per point cube slot
+    vec4 pointShadowRange[2];  // x near, y far (metres) per point slot
+    ivec4 shadowSlots[2];      // shadow code per light (renderMath::assignShadowSlots)
+    vec4 bloomParams;          // x threshold, y soft knee, z intensity, w enabled
 } frame;
 
 layout(push_constant) uniform Push {
@@ -65,6 +72,18 @@ layout(set = 1, binding = 5) uniform sampler2D emissiveMap;
 // fragments outside the shadow camera read depth 1.0 = lit. Always bound,
 // even with no shadow-casting light; lightCount.y then stays -1.
 layout(set = 0, binding = 1) uniform sampler2D shadowMap;
+// Spot shadow maps (bindings 3-6) and point cube shadow maps (7-8),
+// one binding per slot: indexing a sampler array with a per-light slot
+// would need the dynamic-indexing feature, while separate bindings
+// work everywhere and the slot count is small and fixed. Always bound
+// (fallbacks when a slot is unused); frame.shadowSlots says which
+// lights actually sample which map.
+layout(set = 0, binding = 3) uniform sampler2D spotShadowMap0;
+layout(set = 0, binding = 4) uniform sampler2D spotShadowMap1;
+layout(set = 0, binding = 5) uniform sampler2D spotShadowMap2;
+layout(set = 0, binding = 6) uniform sampler2D spotShadowMap3;
+layout(set = 0, binding = 7) uniform samplerCube pointShadowMap0;
+layout(set = 0, binding = 8) uniform samplerCube pointShadowMap1;
 
 layout(location = 0) out vec4 outColor;
 
@@ -133,17 +152,20 @@ vec3 skyIrradiance(vec3 normal) {
     return max(irradiance, vec3(0.0)) * frame.skyHorizon.w; // ambient intensity
 }
 
-// Directional shadow factor in [0, 1]: 1 = fully lit. Manual 3x3 PCF:
-// sample the depth map at nine points spread by the filter radius and
-// average the comparisons, which softens the edge over ~2*radius texels.
-// Biases fight shadow acne (a surface shadowing itself through depth
-// quantisation): the sample point is first pushed along the surface normal
-// (normal bias, metres), then the stored depth must beat the fragment
-// depth by the depth bias, scaled up at grazing light angles where acne
-// is worst. Outside the shadow camera the fragment is lit.
-float shadowFactor(vec3 worldPosition, vec3 normal, float ndl) {
-    vec3 offsetPosition = worldPosition + normal * frame.shadowParams.y;
-    vec4 clip = frame.shadowViewProjection * vec4(offsetPosition, 1.0);
+// Shadow factor in [0, 1]: 1 = fully lit. Manual 3x3 PCF: sample the
+// depth map at nine points spread by the filter radius and average the
+// comparisons, which softens the edge over ~2*radius texels. Biases
+// fight shadow acne (a surface shadowing itself through depth
+// quantisation): the sample point is first pushed along the surface
+// normal (normal bias, metres), then the stored depth must beat the
+// fragment depth by the depth bias, scaled up at grazing light angles
+// where acne is worst. Outside the shadow camera the fragment is lit.
+// params = (depth bias, normal bias, PCF radius texels, 1/map size).
+float pcfShadow2D(sampler2D map, mat4 viewProjection, vec4 params,
+                  vec3 worldPosition, vec3 normal, float ndl) {
+    vec3 offsetPosition = worldPosition + normal * params.y;
+    vec4 clip = viewProjection * vec4(offsetPosition, 1.0);
+    if (clip.w <= 0.0) return 1.0; // behind a spot light's camera
     vec3 ndc = clip.xyz / clip.w;
     // Negative viewport height in the shadow pass (like the mesh
     // pass): NDC +Y is texture row 0, so v flips
@@ -153,16 +175,81 @@ float shadowFactor(vec3 worldPosition, vec3 normal, float ndl) {
             || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    float bias = frame.shadowParams.x * (2.0 - clamp(ndl, 0.0, 1.0));
-    float radius = frame.shadowParams.z * frame.shadowParams.w; // texels -> uv
+    float bias = params.x * (2.0 - clamp(ndl, 0.0, 1.0));
+    float radius = params.z * params.w; // texels -> uv
     float lit = 0.0;
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
-            float storedDepth = texture(shadowMap, uv + vec2(x, y) * radius).r;
+            float storedDepth = texture(map, uv + vec2(x, y) * radius).r;
             lit += storedDepth < ndc.z - bias ? 0.0 : 1.0;
         }
     }
     return lit / 9.0;
+}
+
+float directionalShadowFactor(vec3 worldPosition, vec3 normal, float ndl) {
+    return pcfShadow2D(shadowMap, frame.shadowViewProjection,
+                       frame.shadowParams, worldPosition, normal, ndl);
+}
+
+float spotShadowFactor(int slot, vec3 worldPosition, vec3 normal, float ndl) {
+    // Constant-index branches: each arm samples a different binding.
+    if (slot == 0) return pcfShadow2D(spotShadowMap0, frame.spotShadowViewProjection[0],
+                                      frame.spotShadowParams[0], worldPosition, normal, ndl);
+    if (slot == 1) return pcfShadow2D(spotShadowMap1, frame.spotShadowViewProjection[1],
+                                      frame.spotShadowParams[1], worldPosition, normal, ndl);
+    if (slot == 2) return pcfShadow2D(spotShadowMap2, frame.spotShadowViewProjection[2],
+                                      frame.spotShadowParams[2], worldPosition, normal, ndl);
+    return pcfShadow2D(spotShadowMap3, frame.spotShadowViewProjection[3],
+                       frame.spotShadowParams[3], worldPosition, normal, ndl);
+}
+
+// Point-light shadow: sample the cube map along the light->receiver
+// direction and compare against the receiver's own perspective depth
+// (renderMath::pointShadowDepth). PCF taps offset the direction in the
+// tangent plane by ~radius texels (one texel subtends about 2/size
+// radians at a face centre); taps that cross a face edge simply sample
+// the neighbouring face, which is the cube map's whole point.
+float pcfShadowCube(samplerCube map, vec4 params, vec4 range, vec3 lightPosition,
+                    vec3 worldPosition, vec3 normal, float ndl) {
+    vec3 offsetPosition = worldPosition + normal * params.y;
+    vec3 toReceiver = offsetPosition - lightPosition;
+    float distance = length(toReceiver);
+    if (distance <= range.x || distance >= range.y) return 1.0;
+    vec3 direction = toReceiver / distance;
+    // Stored cube depth is perspective depth along the face axis
+    // (planar view depth), not radial distance: the receiver depth
+    // must use the major-axis component, which is exactly the view
+    // depth the face camera saw. Using the radial distance here
+    // shadows everything except a disc around each face axis.
+    float planarDepth = max(max(abs(toReceiver.x), abs(toReceiver.y)),
+                            abs(toReceiver.z));
+    float receiverDepth = range.y * (planarDepth - range.x)
+                        / ((range.y - range.x) * planarDepth);
+    float bias = params.x * (2.0 - clamp(ndl, 0.0, 1.0));
+    vec3 helper = abs(direction.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(helper, direction));
+    vec3 bitangent = cross(direction, tangent);
+    float radius = params.z * 2.0 * params.w; // texels -> radians (approx)
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            vec3 tap = direction + (tangent * float(x) + bitangent * float(y)) * radius;
+            float storedDepth = texture(map, tap).r;
+            lit += storedDepth < receiverDepth - bias ? 0.0 : 1.0;
+        }
+    }
+    return lit / 9.0;
+}
+
+float pointShadowFactor(int slot, vec3 lightPosition, vec3 worldPosition,
+                        vec3 normal, float ndl) {
+    if (slot == 0) return pcfShadowCube(pointShadowMap0, frame.pointShadowParams[0],
+                                        frame.pointShadowRange[0], lightPosition,
+                                        worldPosition, normal, ndl);
+    return pcfShadowCube(pointShadowMap1, frame.pointShadowParams[1],
+                         frame.pointShadowRange[1], lightPosition,
+                         worldPosition, normal, ndl);
 }
 
 void main() {
@@ -248,11 +335,19 @@ void main() {
         }
 
         vec3 radiance = colorIntensity.rgb * colorIntensity.w * attenuation;
-        // Only the one directional light the renderer picked casts a
-        // shadow (lightCount.y); every other light is unshadowed.
-        if (i == frame.lightCount.y) {
-            radiance *= shadowFactor(inWorldPosition, n,
-                                     max(dot(n, l), 0.0));
+        // Shadow slot code for this light (renderMath::assignShadowSlots):
+        // 0 unshadowed, 1 directional, 2-5 spot slots, 6-7 point slots.
+        int shadowCode = frame.shadowSlots[i >> 2][i & 3];
+        if (shadowCode == 1) {
+            radiance *= directionalShadowFactor(inWorldPosition, n,
+                                                max(dot(n, l), 0.0));
+        } else if (shadowCode >= 2 && shadowCode <= 5) {
+            radiance *= spotShadowFactor(shadowCode - 2, inWorldPosition, n,
+                                         max(dot(n, l), 0.0));
+        } else if (shadowCode >= 6) {
+            radiance *= pointShadowFactor(shadowCode - 6, positionType.xyz,
+                                          inWorldPosition, n,
+                                          max(dot(n, l), 0.0));
         }
         vec3 h = normalize(v + l);
         float ndl = max(dot(n, l), 0.0);

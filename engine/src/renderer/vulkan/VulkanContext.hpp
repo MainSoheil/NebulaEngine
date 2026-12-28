@@ -1,8 +1,9 @@
 #pragma once
 
+#include "nebula/renderer/Validation.hpp"
+
 #include <vulkan/vulkan_raii.hpp>
 
-#include <atomic>
 #include <cstdint>
 
 namespace nebula {
@@ -14,7 +15,7 @@ class Window;
 class VulkanContext {
 public:
     VulkanContext(const Window& window, bool validation,
-                  std::atomic<std::uint32_t>* validationErrors);
+                  ValidationMessageCounts* validationMessages);
 
     [[nodiscard]] const vk::raii::Instance& instance() const { return instance_; }
     [[nodiscard]] const vk::raii::PhysicalDevice& physicalDevice() const { return physicalDevice_; }
@@ -47,6 +48,13 @@ public:
     // the bit is somehow absent. The limits size workgroup dispatches
     // and clamp particle capacity.
     [[nodiscard]] bool computeSupported() const { return computeSupported_; }
+    // Vulkan 1.3 maintenance4 feature, queried and enabled when offered.
+    // particles.comp sizes its workgroup with a specialization constant
+    // (OpExecutionMode LocalSizeId), which is only legal with this
+    // feature on -- the validation layer flagged it in M10. Without it
+    // the renderer disables GPU particles instead of creating an
+    // invalid shader module.
+    [[nodiscard]] bool maintenance4Supported() const { return maintenance4_; }
     [[nodiscard]] std::uint32_t maxComputeWorkGroupInvocations() const {
         return maxComputeWorkGroupInvocations_;
     }
@@ -58,7 +66,7 @@ public:
     }
 
 private:
-    void createInstance(bool validation, std::atomic<std::uint32_t>* validationErrors);
+    void createInstance(bool validation, ValidationMessageCounts* validationMessages);
     void pickPhysicalDevice();
     void createDevice();
 
@@ -77,6 +85,7 @@ private:
     std::uint32_t timestampValidBits_ = 0;
     float timestampPeriod_ = 0.0f;
     bool computeSupported_ = false;
+    bool maintenance4_ = false;
     std::uint32_t maxComputeWorkGroupInvocations_ = 0;
     std::uint32_t maxComputeWorkGroupCountX_ = 0;
     std::uint64_t maxStorageBufferRange_ = 0;

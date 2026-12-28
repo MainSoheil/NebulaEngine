@@ -26,6 +26,12 @@ layout(set = 0, binding = 0) uniform Frame {
     vec4 sunColor;       // rgb = sun colour, w = sun intensity
     vec4 skySh[4];       // L0+L1 SH of sky radiance (rgb per coeff)
     vec4 postParams;     // x = exposure, y = output is sRGB-encoded by HW
+    mat4 spotShadowViewProjection[4]; // per spot shadow slot (M10)
+    vec4 spotShadowParams[4];  // x bias, y normal bias, z PCF radius, w 1/size
+    vec4 pointShadowParams[2]; // same, per point cube slot
+    vec4 pointShadowRange[2];  // x near, y far (metres) per point slot
+    ivec4 shadowSlots[2];      // shadow code per light (renderMath::assignShadowSlots)
+    vec4 bloomParams;          // x threshold, y soft knee, z intensity, w enabled
 } frame;
 
 struct Instance {
@@ -36,15 +42,14 @@ layout(set = 2, binding = 0) readonly buffer Instances {
     Instance instances[];
 };
 
+// Model (identity; instances carry their own) + per-pass shadow
+// camera, exactly 128 bytes like shadow.vert.
 layout(push_constant) uniform Push {
     mat4 model;
-    vec4 albedo;
-    vec4 emissive;
-    vec4 params;
-    vec4 uvParams;
+    mat4 shadowViewProjection;
 } push;
 
 void main() {
     mat4 model = push.model * instances[gl_InstanceIndex].model;
-    gl_Position = frame.shadowViewProjection * model * vec4(inPosition, 1.0);
+    gl_Position = push.shadowViewProjection * model * vec4(inPosition, 1.0);
 }
