@@ -1822,6 +1822,27 @@ private:
             mutate(component);
             editor_.setPhysics(id, component);
         };
+        auto applyJoints = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity) return;
+            std::vector<physics::JointComponent> joints = entity->joints;
+            mutate(joints);
+            editor_.setJoints(id, std::move(joints));
+        };
+        auto applyCloth = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity || !entity->cloth) return;
+            physics::ClothComponent component = *entity->cloth;
+            mutate(component);
+            editor_.setCloth(id, component);
+        };
+        auto applySoft = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity || !entity->softBody) return;
+            physics::SoftBodyComponent component = *entity->softBody;
+            mutate(component);
+            editor_.setSoftBody(id, component);
+        };
         auto applyLight = [&](auto&& mutate) {
             const Entity* entity = scene_.find(id);
             if (!entity || !entity->light) return;
@@ -2178,14 +2199,15 @@ private:
                     ImGui::EndCombo();
                 }
                 const auto shapeName = [](physics::ShapeType shape) {
-                    return shape == physics::ShapeType::Sphere  ? "Sphere"
-                           : shape == physics::ShapeType::Box   ? "Box"
-                                                                 : "Plane";
+                    return shape == physics::ShapeType::Sphere   ? "Sphere"
+                           : shape == physics::ShapeType::Box    ? "Box"
+                           : shape == physics::ShapeType::Capsule ? "Capsule"
+                                                                  : "Plane";
                 };
                 if (ImGui::BeginCombo("Shape", shapeName(component.shape))) {
                     for (const physics::ShapeType shape :
                          {physics::ShapeType::Sphere, physics::ShapeType::Box,
-                          physics::ShapeType::Plane}) {
+                          physics::ShapeType::Capsule, physics::ShapeType::Plane}) {
                         if (ImGui::Selectable(shapeName(shape), component.shape == shape)) {
                             instantEdit("Change Physics Shape", [&] {
                                 applyPhysics(
@@ -2260,6 +2282,36 @@ private:
                     });
                 }
                 tooltip("Off makes the body gravity-only (orbit/particle demos).");
+                if (component.shape == physics::ShapeType::Capsule) {
+                    dragFloatField("Capsule Radius (m)",
+                                   static_cast<float>(component.radius), 0.01f,
+                                   0.001f, 100.0f, "Edit Capsule Radius",
+                                   [&](float value) {
+                                       applyPhysics([&](physics::PhysicsComponent& c) {
+                                           c.radius = value;
+                                       });
+                                   });
+                    dragFloatField("Capsule Half Height (m)",
+                                   static_cast<float>(component.capsuleHalfHeight),
+                                   0.01f, 0.0f, 100.0f, "Edit Capsule Half Height",
+                                   [&](float value) {
+                                       applyPhysics([&](physics::PhysicsComponent& c) {
+                                           c.capsuleHalfHeight = value;
+                                       });
+                                   });
+                    tooltip("Segment half-length along local Y; total height is "
+                            "2 * (half height + radius).");
+                }
+                bool ccd = component.ccd;
+                if (ImGui::Checkbox("CCD (swept, fast bodies)", &ccd)) {
+                    instantEdit("Toggle Physics CCD", [&] {
+                        applyPhysics(
+                            [&](physics::PhysicsComponent& c) { c.ccd = ccd; });
+                    });
+                }
+                tooltip("Swept sphere/capsule-centre vs plane/box/sphere, so a "
+                        "fast projectile cannot tunnel. Box projectiles and "
+                        "rotation sweep are not covered (ADR 0009).");
                 if (ImGui::SmallButton("Remove Physics")) {
                     instantEdit("Remove Physics",
                                 [&] { editor_.setPhysics(id, std::nullopt); });
@@ -2289,6 +2341,402 @@ private:
                         editor_.setPhysics(id, component);
                     });
                 }
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Joints", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!display->physics)
+                ImGui::TextDisabled("Joints need a physics body on this entity "
+                                    "(add one above); the target needs one too, "
+                                    "unless it is the world frame.");
+            const auto jointTypeName = [](physics::JointType type) {
+                return type == physics::JointType::Distance    ? "Distance"
+                       : type == physics::JointType::BallSocket ? "Ball Socket"
+                       : type == physics::JointType::Hinge      ? "Hinge"
+                       : type == physics::JointType::Prismatic  ? "Prismatic"
+                                                                : "Spring";
+            };
+            for (std::size_t jointIndex = 0; jointIndex < display->joints.size();
+                 ++jointIndex) {
+                const physics::JointComponent joint = display->joints[jointIndex];
+                ImGui::PushID(static_cast<int>(jointIndex));
+                ImGui::TextColored(ImVec4{0.75f, 0.85f, 1.0f, 1.0f}, "Joint %zu: %s",
+                                   jointIndex + 1, jointTypeName(joint.type));
+                if (ImGui::BeginCombo("Type", jointTypeName(joint.type))) {
+                    for (const physics::JointType type :
+                         {physics::JointType::Distance, physics::JointType::BallSocket,
+                          physics::JointType::Hinge, physics::JointType::Prismatic,
+                          physics::JointType::Spring}) {
+                        if (ImGui::Selectable(jointTypeName(type), joint.type == type))
+                            instantEdit("Change Joint Type", [&] {
+                                applyJoints([&](std::vector<physics::JointComponent>& js) {
+                                    if (jointIndex < js.size()) js[jointIndex].type = type;
+                                });
+                            });
+                    }
+                    ImGui::EndCombo();
+                }
+                const std::string targetPreview =
+                    joint.target.empty() ? "World (fixed anchor)" : joint.target;
+                if (ImGui::BeginCombo("Target", targetPreview.c_str())) {
+                    if (ImGui::Selectable("World (fixed anchor)", joint.target.empty()))
+                        instantEdit("Set Joint Target", [&] {
+                            applyJoints([&](std::vector<physics::JointComponent>& js) {
+                                if (jointIndex < js.size()) {
+                                    js[jointIndex].target.clear();
+                                    js[jointIndex].targetEntity = 0;
+                                }
+                            });
+                        });
+                    for (const Entity& candidate : scene_.entities()) {
+                        if (candidate.id == id || !candidate.physics) continue;
+                        if (ImGui::Selectable(candidate.name.c_str(),
+                                              joint.target == candidate.name)) {
+                            const EntityId targetId = candidate.id;
+                            const std::string targetName = candidate.name;
+                            instantEdit("Set Joint Target", [&] {
+                                applyJoints(
+                                    [&](std::vector<physics::JointComponent>& js) {
+                                        if (jointIndex < js.size()) {
+                                            js[jointIndex].target = targetName;
+                                            js[jointIndex].targetEntity = targetId;
+                                        }
+                                    });
+                            });
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                tooltip("The other body. World anchors the joint to a fixed point "
+                        "(pendulum). Targets serialize by name.");
+                dragVec3Field("Anchor (local)", glm::vec3{joint.anchor}, 0.01f,
+                              "Edit Joint Anchor", [&](glm::vec3 value) {
+                                  applyJoints(
+                                      [&](std::vector<physics::JointComponent>& js) {
+                                          if (jointIndex < js.size())
+                                              js[jointIndex].anchor = {value.x, value.y,
+                                                                       value.z};
+                                      });
+                              });
+                dragVec3Field(joint.target.empty() ? "World Anchor"
+                                                   : "Target Anchor (local)",
+                              glm::vec3{joint.targetAnchor}, 0.01f,
+                              "Edit Joint Target Anchor", [&](glm::vec3 value) {
+                                  applyJoints(
+                                      [&](std::vector<physics::JointComponent>& js) {
+                                          if (jointIndex < js.size())
+                                              js[jointIndex].targetAnchor = {
+                                                  value.x, value.y, value.z};
+                                      });
+                              });
+                if (joint.type == physics::JointType::Hinge ||
+                    joint.type == physics::JointType::Prismatic) {
+                    dragVec3Field("Axis (local)", glm::vec3{joint.axis}, 0.01f,
+                                  "Edit Joint Axis", [&](glm::vec3 value) {
+                                      applyJoints(
+                                          [&](std::vector<physics::JointComponent>& js) {
+                                              if (jointIndex < js.size())
+                                                  js[jointIndex].axis = {value.x, value.y,
+                                                                         value.z};
+                                          });
+                                  });
+                    dragVec3Field("Target Axis (local)", glm::vec3{joint.targetAxis},
+                                  0.01f, "Edit Joint Target Axis",
+                                  [&](glm::vec3 value) {
+                                      applyJoints(
+                                          [&](std::vector<physics::JointComponent>& js) {
+                                              if (jointIndex < js.size())
+                                                  js[jointIndex].targetAxis = {
+                                                      value.x, value.y, value.z};
+                                          });
+                                  });
+                }
+                if (joint.type == physics::JointType::Distance ||
+                    joint.type == physics::JointType::Spring)
+                    dragFloatField("Rest Length (m, -1 = at Play)",
+                                   static_cast<float>(joint.restLength), 0.01f, -1.0f,
+                                   100.0f, "Edit Joint Rest Length", [&](float value) {
+                                       applyJoints(
+                                           [&](std::vector<physics::JointComponent>& js) {
+                                               if (jointIndex < js.size())
+                                                   js[jointIndex].restLength = value;
+                                           });
+                                   });
+                if (joint.type == physics::JointType::Spring) {
+                    dragFloatField("Stiffness (N/m)",
+                                   static_cast<float>(joint.stiffness), 1.0f, 0.0f,
+                                   100000.0f, "Edit Spring Stiffness", [&](float value) {
+                                       applyJoints(
+                                           [&](std::vector<physics::JointComponent>& js) {
+                                               if (jointIndex < js.size())
+                                                   js[jointIndex].stiffness = value;
+                                           });
+                                   });
+                    dragFloatField("Damping (N s/m)",
+                                   static_cast<float>(joint.damping), 0.05f, 0.0f,
+                                   1000.0f, "Edit Spring Damping", [&](float value) {
+                                       applyJoints(
+                                           [&](std::vector<physics::JointComponent>& js) {
+                                               if (jointIndex < js.size())
+                                                   js[jointIndex].damping = value;
+                                           });
+                                   });
+                } else {
+                    bool limits = joint.enableLimits;
+                    if (ImGui::Checkbox("Enable Limits", &limits))
+                        instantEdit("Toggle Joint Limits", [&] {
+                            applyJoints([&](std::vector<physics::JointComponent>& js) {
+                                if (jointIndex < js.size())
+                                    js[jointIndex].enableLimits = limits;
+                            });
+                        });
+                    tooltip("Hinge: angle limits (rad, zero at Play). Prismatic: "
+                            "translation limits (m). Distance: min/max length -- "
+                            "max only makes a rope.");
+                    if (limits) {
+                        dragFloatField("Min Limit", static_cast<float>(joint.minLimit),
+                                       0.01f, -100.0f, 100.0f, "Edit Joint Min Limit",
+                                       [&](float value) {
+                                           applyJoints(
+                                               [&](std::vector<physics::JointComponent>& js) {
+                                                   if (jointIndex < js.size())
+                                                       js[jointIndex].minLimit = value;
+                                               });
+                                       });
+                        dragFloatField("Max Limit", static_cast<float>(joint.maxLimit),
+                                       0.01f, -100.0f, 100.0f, "Edit Joint Max Limit",
+                                       [&](float value) {
+                                           applyJoints(
+                                               [&](std::vector<physics::JointComponent>& js) {
+                                                   if (jointIndex < js.size())
+                                                       js[jointIndex].maxLimit = value;
+                                               });
+                                       });
+                    }
+                }
+                bool breakable = std::isfinite(joint.breakForce);
+                if (ImGui::Checkbox("Breakable", &breakable))
+                    instantEdit("Toggle Joint Breakable", [&] {
+                        applyJoints([&](std::vector<physics::JointComponent>& js) {
+                            if (jointIndex < js.size())
+                                js[jointIndex].breakForce =
+                                    breakable ? 500.0
+                                              : std::numeric_limits<double>::infinity();
+                        });
+                    });
+                if (breakable)
+                    dragFloatField("Break Force (N)",
+                                   static_cast<float>(joint.breakForce), 5.0f, 0.0f,
+                                   1000000.0f, "Edit Joint Break Force",
+                                   [&](float value) {
+                                       applyJoints(
+                                           [&](std::vector<physics::JointComponent>& js) {
+                                               if (jointIndex < js.size())
+                                                   js[jointIndex].breakForce = value;
+                                           });
+                                   });
+                if (ImGui::SmallButton("Remove Joint"))
+                    instantEdit("Remove Joint", [&] {
+                        applyJoints([&](std::vector<physics::JointComponent>& js) {
+                            if (jointIndex < js.size())
+                                js.erase(js.begin() +
+                                         static_cast<std::ptrdiff_t>(jointIndex));
+                        });
+                    });
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (ImGui::SmallButton("Add Joint (ball socket to world)")) {
+                instantEdit("Add Joint", [&] {
+                    applyJoints([&](std::vector<physics::JointComponent>& js) {
+                        physics::JointComponent joint;
+                        joint.type = physics::JointType::BallSocket;
+                        joint.targetAnchor = glm::vec3{display->transform.position} +
+                                             glm::vec3{0.0f, 1.5f, 0.0f};
+                        js.push_back(joint);
+                    });
+                });
+                setStatus("Joint added: pick a target/type above, then Play");
+            }
+            tooltip("Creates a ball-socket joint anchored 1.5 m above the entity. "
+                    "Change type and target in the joint section; anchors are "
+                    "local to each body.");
+        }
+
+        if (ImGui::CollapsingHeader("Cloth", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (display->cloth) {
+                const physics::ClothDefinition& def = display->cloth->definition;
+                ImGui::TextDisabled("%d x %d particles, spacing %.3f m. Entity "
+                                    "position is the top-left particle; rotation "
+                                    "aims the sheet. Keep at scene root.",
+                                    def.columns, def.rows, def.spacing);
+                dragFloatField("Spacing (m)", static_cast<float>(def.spacing), 0.005f,
+                               0.01f, 2.0f, "Edit Cloth Spacing", [&](float value) {
+                                   applyCloth([&](physics::ClothComponent& c) {
+                                       c.definition.spacing = value;
+                                   });
+                               });
+                dragFloatField("Particle Mass (kg)",
+                               static_cast<float>(def.particleMass), 0.001f, 0.0001f,
+                               10.0f, "Edit Cloth Mass", [&](float value) {
+                                   applyCloth([&](physics::ClothComponent& c) {
+                                       c.definition.particleMass = value;
+                                   });
+                               });
+                dragVec3Field("Wind Velocity (m/s)", glm::vec3{def.windVelocity},
+                              0.05f, "Edit Cloth Wind", [&](glm::vec3 value) {
+                                  applyCloth([&](physics::ClothComponent& c) {
+                                      c.definition.windVelocity = {value.x, value.y,
+                                                                   value.z};
+                                  });
+                              });
+                dragFloatField("Wind Drag (1/s)", static_cast<float>(def.windDrag),
+                               0.02f, 0.0f, 10.0f, "Edit Cloth Wind Drag",
+                               [&](float value) {
+                                   applyCloth([&](physics::ClothComponent& c) {
+                                       c.definition.windDrag = value;
+                                   });
+                               });
+                dragFloatField("Damping (1/s)", static_cast<float>(def.damping),
+                               0.02f, 0.0f, 10.0f, "Edit Cloth Damping",
+                               [&](float value) {
+                                   applyCloth([&](physics::ClothComponent& c) {
+                                       c.definition.damping = value;
+                                   });
+                               });
+                bool pinTop = def.pinTopRow;
+                if (ImGui::Checkbox("Pin Top Row", &pinTop))
+                    instantEdit("Toggle Cloth Pin Top Row", [&] {
+                        applyCloth([&](physics::ClothComponent& c) {
+                            c.definition.pinTopRow = pinTop;
+                        });
+                    });
+                bool selfCollision = def.selfCollision;
+                if (ImGui::Checkbox("Self Collision (O(n^2))", &selfCollision))
+                    instantEdit("Toggle Cloth Self Collision", [&] {
+                        applyCloth([&](physics::ClothComponent& c) {
+                            c.definition.selfCollision = selfCollision;
+                        });
+                    });
+                tooltip("Exact particle-particle separation; fine for small "
+                        "sheets, expensive for large ones. Off by default.");
+                if (!def.pinnedIndices.empty())
+                    ImGui::TextDisabled("%zu pinned particles (by index)",
+                                        def.pinnedIndices.size());
+                if (ImGui::SmallButton("Pin Left Column (flag)"))
+                    instantEdit("Pin Cloth Left Column", [&] {
+                        applyCloth([&](physics::ClothComponent& c) {
+                            c.definition.pinnedIndices.clear();
+                            for (int row = 0; row < c.definition.rows; ++row)
+                                c.definition.pinnedIndices.push_back(
+                                    row * c.definition.columns);
+                        });
+                    });
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear Pins"))
+                    instantEdit("Clear Cloth Pins", [&] {
+                        applyCloth([&](physics::ClothComponent& c) {
+                            c.definition.pinnedIndices.clear();
+                            c.definition.pinTopRow = false;
+                        });
+                    });
+                if (ImGui::SmallButton("Remove Cloth")) {
+                    instantEdit("Remove Cloth",
+                                [&] { editor_.setCloth(id, std::nullopt); });
+                    setStatus(std::format("Removed cloth from '{}'", display->name));
+                }
+            } else {
+                ImGui::TextDisabled("No cloth. The preview mesh replaces the "
+                                    "entity mesh; Play simulates it as a "
+                                    "dynamic mesh.");
+                if (ImGui::SmallButton("Add Cloth (flag)")) {
+                    instantEdit("Add Cloth", [&] {
+                        physics::ClothComponent cloth;
+                        cloth.definition.columns = 17;
+                        cloth.definition.rows = 11;
+                        cloth.definition.spacing = 0.12;
+                        cloth.definition.windVelocity = {0.0, 0.0, 3.0};
+                        for (int row = 0; row < cloth.definition.rows; ++row)
+                            cloth.definition.pinnedIndices.push_back(
+                                row * cloth.definition.columns);
+                        editor_.setCloth(id, cloth);
+                    });
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Add Cloth (hanging)")) {
+                    instantEdit("Add Cloth", [&] {
+                        physics::ClothComponent cloth;
+                        cloth.definition.pinTopRow = true;
+                        editor_.setCloth(id, cloth);
+                    });
+                }
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Soft Body", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (display->softBody) {
+                const physics::SoftBodyDefinition& def =
+                    display->softBody->definition;
+                ImGui::TextDisabled("Resolution %d (%d particles). Entity "
+                                    "position is the centre at Play; keep at "
+                                    "scene root.",
+                                    def.resolution,
+                                    def.resolution * def.resolution * def.resolution);
+                dragVec3Field("Size (m)", glm::vec3{def.size}, 0.01f,
+                              "Edit Soft Body Size", [&](glm::vec3 value) {
+                                  applySoft([&](physics::SoftBodyComponent& c) {
+                                      c.definition.size = {std::max(value.x, 0.05f),
+                                                           std::max(value.y, 0.05f),
+                                                           std::max(value.z, 0.05f)};
+                                  });
+                              });
+                dragFloatField("Compliance (lower = stiffer)",
+                               static_cast<float>(def.compliance), 1e-7f, 1e-6f,
+                               1e-3f, "Edit Soft Compliance", [&](float value) {
+                                   applySoft([&](physics::SoftBodyComponent& c) {
+                                       c.definition.compliance =
+                                           std::max(static_cast<double>(value), 1e-6);
+                                   });
+                               });
+                tooltip("XPBD compliance. Below ~1e-6 the over-constrained "
+                        "lattice goes unstable (measured), so the editor "
+                        "clamps there; softer jelly = larger compliance.");
+                dragFloatField("Pressure Compliance",
+                               static_cast<float>(def.pressureCompliance), 1e-8f,
+                               0.0f, 1e-3f, "Edit Soft Pressure Compliance",
+                               [&](float value) {
+                                   applySoft([&](physics::SoftBodyComponent& c) {
+                                       c.definition.pressureCompliance = value;
+                                   });
+                               });
+                dragFloatField("Damping (1/s)", static_cast<float>(def.damping),
+                               0.02f, 0.0f, 10.0f, "Edit Soft Damping",
+                               [&](float value) {
+                                   applySoft([&](physics::SoftBodyComponent& c) {
+                                       c.definition.damping = value;
+                                   });
+                               });
+                dragVec3Field("Initial Velocity (m/s)",
+                              glm::vec3{def.initialVelocity}, 0.05f,
+                              "Edit Soft Initial Velocity", [&](glm::vec3 value) {
+                                  applySoft([&](physics::SoftBodyComponent& c) {
+                                      c.definition.initialVelocity = {value.x, value.y,
+                                                                      value.z};
+                                  });
+                              });
+                if (ImGui::SmallButton("Remove Soft Body")) {
+                    instantEdit("Remove Soft Body",
+                                [&] { editor_.setSoftBody(id, std::nullopt); });
+                    setStatus(
+                        std::format("Removed soft body from '{}'", display->name));
+                }
+            } else {
+                ImGui::TextDisabled("No soft body (jelly). Play simulates it as "
+                                    "a dynamic mesh.");
+                if (ImGui::SmallButton("Add Soft Body (jelly cube)"))
+                    instantEdit("Add Soft Body", [&] {
+                        editor_.setSoftBody(id, physics::SoftBodyComponent{});
+                    });
             }
         }
 
@@ -2984,6 +3432,31 @@ private:
                         diagnostics->momentum.z);
             ImGui::TextDisabled("Watch total energy: drift means dt is too large "
                                 "or contacts are injecting energy.");
+            if (diagnostics->jointCount > 0 || !diagnostics->cloth.empty() ||
+                !diagnostics->softBodies.empty()) {
+                ImGui::Text("Joints %zu (%zu broken), constraint error max %.3g / "
+                            "mean %.3g, solver iterations %d, CCD clamps %zu",
+                            diagnostics->jointCount, diagnostics->brokenJointCount,
+                            diagnostics->maxConstraintError,
+                            diagnostics->meanConstraintError,
+                            diagnostics->solverIterationsUsed,
+                            diagnostics->ccdClampCount);
+                for (std::size_t i = 0; i < diagnostics->cloth.size(); ++i) {
+                    const physics::ClothStats& cloth = diagnostics->cloth[i];
+                    ImGui::Text("Cloth %zu: %zu particles, %zu constraints, %zu "
+                                "pinned, max stretch %.3g, max speed %.3g m/s",
+                                i + 1, cloth.particleCount, cloth.constraintCount,
+                                cloth.pinnedCount, cloth.maxStretch, cloth.maxSpeed);
+                }
+                for (std::size_t i = 0; i < diagnostics->softBodies.size(); ++i) {
+                    const physics::SoftBodyStats& soft = diagnostics->softBodies[i];
+                    ImGui::Text("Soft body %zu: %zu particles, volume ratio %.4f, "
+                                "max stretch %.3g, centroid (%.2f, %.2f, %.2f)",
+                                i + 1, soft.particleCount, soft.volumeRatio,
+                                soft.maxStretch, soft.centroid.x, soft.centroid.y,
+                                soft.centroid.z);
+                }
+            }
         } else {
             ImGui::TextDisabled("Physics: press Play to build the runtime world "
                                 "(%zu authored bodies).",

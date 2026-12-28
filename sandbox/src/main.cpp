@@ -7,6 +7,7 @@
 #include "nebula/core/Experiment.hpp"
 #include "nebula/core/Log.hpp"
 #include "nebula/editor/Editor.hpp"
+#include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
@@ -398,6 +399,234 @@ Scene makePileDemo() {
     return scene;
 }
 
+// --- M8 simulation-depth demo scenes ----------------------------------------
+// Same pattern as M7: ordinary authored scenes with joint/cloth/soft
+// components; Play (Tab / --play) builds them in the runtime snapshot.
+
+physics::PhysicsComponent dynamicSphere(double radius, double mass) {
+    physics::PhysicsComponent component;
+    component.radius = radius;
+    component.mass = mass;
+    component.restitution = 0.1;
+    component.friction = 0.6;
+    component.allowSleep = false;
+    return component;
+}
+
+// A ball-socket pendulum chain (8 links + heavy bob) beside a distance-
+// joint rope with slack limits. Watch the chain keep its length: joint
+// constraint error is in the editor profiler.
+Scene makeChainDemo() {
+    Scene scene = makePhysicsBase("Physics: Chain & Rope", true);
+    scene.camera.transform.position = {0.0f, 3.0f, 10.5f};
+    scene.camera.lookAt({0.0f, 2.2f, 0.0f});
+    // Anchor beam.
+    physics::PhysicsComponent beam;
+    beam.type = physics::BodyType::Static;
+    beam.shape = physics::ShapeType::Box;
+    beam.halfExtents = {3.2, 0.12, 0.12};
+    Entity& beamEntity = addBody(scene, "Cube", "Anchor Beam", {0.0f, 4.7f, 0.0f},
+                                 1.0f, {0.35f, 0.32f, 0.30f}, beam);
+    beamEntity.transform.scale = {6.4f, 0.24f, 0.24f};
+
+    const physics::Vec3 dir{0.574, -0.819, 0.0}; // 35 degrees from vertical
+    const double spacing = 0.55;
+    const physics::Vec3 anchor{-2.2, 4.55, 0.0};
+    std::vector<Entity*> links;
+    for (int i = 0; i < 8; ++i) {
+        const physics::Vec3 centre = anchor + dir * (spacing * (i + 0.5));
+        const bool bob = i == 7;
+        Entity& link = addBody(
+            scene, "Sphere", bob ? "Bob" : "Link " + std::to_string(i + 1),
+            {static_cast<float>(centre.x), static_cast<float>(centre.y), 0.0f},
+            bob ? 0.62f : 0.34f,
+            bob ? glm::vec3{0.90f, 0.35f, 0.25f} : glm::vec3{0.75f, 0.78f, 0.85f},
+            dynamicSphere(bob ? 0.31 : 0.17, bob ? 4.0 : 0.5));
+        links.push_back(&link);
+    }
+    for (int i = 0; i < 8; ++i) {
+        physics::JointComponent joint;
+        joint.type = physics::JointType::BallSocket;
+        joint.anchor = -dir * (spacing * 0.5);
+        if (i == 0) {
+            joint.target = ""; // world frame anchor point
+            joint.targetAnchor = anchor;
+        } else {
+            joint.target = links[i - 1]->name;
+            joint.targetEntity = links[i - 1]->id;
+            joint.targetAnchor = dir * (spacing * 0.5);
+        }
+        links[i]->joints.push_back(joint);
+    }
+    // Rope: distance joints with a max-length limit only, so it can go
+    // slack and fold -- a rope, not a rod.
+    const physics::Vec3 ropeAnchor{1.6, 4.55, 0.0};
+    Entity* previous = nullptr;
+    for (int i = 0; i < 7; ++i) {
+        Entity& link = addBody(scene, "Sphere", "Rope " + std::to_string(i + 1),
+                               {1.6f + 0.42f * static_cast<float>(i), 4.3f, 0.0f},
+                               0.26f, {0.85f, 0.65f, 0.35f},
+                               dynamicSphere(0.13, 0.3));
+        physics::JointComponent joint;
+        joint.type = physics::JointType::Distance;
+        joint.enableLimits = true;
+        joint.minLimit = 0.0;
+        joint.maxLimit = 0.45;
+        if (!previous) {
+            joint.target = "";
+            joint.targetAnchor = ropeAnchor;
+        } else {
+            joint.target = previous->name;
+            joint.targetEntity = previous->id;
+        }
+        link.joints.push_back(joint);
+        previous = &link;
+    }
+    return scene;
+}
+
+// A flag in wind (left column pinned) plus a sheet draped over a sphere.
+// Cloth coupling is one-way: particles collide with the sphere/ground,
+// the bodies do not feel the cloth.
+Scene makeClothDemo() {
+    Scene scene = makePhysicsBase("Physics: Cloth", true);
+    scene.camera.transform.position = {0.0f, 2.6f, 9.5f};
+    scene.camera.lookAt({0.0f, 1.8f, 0.0f});
+    physics::PhysicsComponent pole;
+    pole.type = physics::BodyType::Static;
+    pole.shape = physics::ShapeType::Capsule;
+    pole.radius = 0.05;
+    pole.capsuleHalfHeight = 1.9;
+    Entity& poleEntity = addBody(scene, "Cylinder", "Flag Pole", {-2.6f, 1.95f, 0.0f},
+                                 1.0f, {0.55f, 0.55f, 0.60f}, pole);
+    poleEntity.transform.scale = {0.1f, 3.9f, 0.1f};
+
+    Entity& flag = scene.create("Flag");
+    flag.transform.position = {-2.52f, 3.55f, 0.0f};
+    flag.material.albedo = {0.85f, 0.30f, 0.28f, 1.0f};
+    flag.material.roughness = 0.85f;
+    flag.material.doubleSided = true;
+    physics::ClothComponent flagCloth;
+    flagCloth.definition.columns = 21;
+    flagCloth.definition.rows = 13;
+    flagCloth.definition.spacing = 0.11;
+    flagCloth.definition.windVelocity = {2.5, 0.3, 3.5};
+    flagCloth.definition.windDrag = 1.2;
+    for (int row = 0; row < flagCloth.definition.rows; ++row)
+        flagCloth.definition.pinnedIndices.push_back(
+            row * flagCloth.definition.columns); // left column on the pole
+    flag.cloth = flagCloth;
+    flag.mesh = physics::makeClothPreviewMesh(flagCloth);
+
+    physics::PhysicsComponent ball;
+    ball.type = physics::BodyType::Static;
+    ball.radius = 0.85;
+    ball.friction = 0.7;
+    addBody(scene, "Sphere", "Drape Sphere", {1.9f, 0.85f, 0.0f}, 1.7f,
+            {0.35f, 0.55f, 0.90f}, ball);
+    Entity& drape = scene.create("Drape Cloth");
+    drape.transform.position = {0.75f, 2.05f, -1.15f};
+    drape.transform.setEulerDegrees({-90.0f, 0.0f, 0.0f}); // sheet lies in XZ
+    drape.material.albedo = {0.95f, 0.80f, 0.35f, 1.0f};
+    drape.material.roughness = 0.9f;
+    drape.material.doubleSided = true;
+    physics::ClothComponent drapeCloth;
+    drapeCloth.definition.columns = 19;
+    drapeCloth.definition.rows = 19;
+    drapeCloth.definition.spacing = 0.13;
+    drapeCloth.definition.friction = 0.7;
+    drape.cloth = drapeCloth;
+    drape.mesh = physics::makeClothPreviewMesh(drapeCloth);
+    return scene;
+}
+
+// Jelly cubes dropped on the ground and on a crate: XPBD lattice + volume
+// (pressure) constraint. Compliance is the stiffness knob.
+Scene makeSoftDemo() {
+    Scene scene = makePhysicsBase("Physics: Soft Bodies", true);
+    scene.camera.transform.position = {0.0f, 2.8f, 9.0f};
+    scene.camera.lookAt({0.0f, 1.2f, 0.0f});
+    physics::PhysicsComponent crate;
+    crate.type = physics::BodyType::Static;
+    crate.shape = physics::ShapeType::Box;
+    crate.halfExtents = {0.7, 0.35, 0.7};
+    crate.friction = 0.8;
+    Entity& crateEntity = addBody(scene, "Cube", "Crate", {1.8f, 0.35f, 0.0f}, 1.0f,
+                                  {0.55f, 0.42f, 0.30f}, crate);
+    crateEntity.transform.scale = {1.4f, 0.7f, 1.4f};
+
+    const struct {
+        const char* name;
+        glm::vec3 position;
+        float size;
+        int resolution;
+        double compliance;
+        glm::vec3 colour;
+        physics::Vec3 velocity;
+    } jellies[] = {
+        {"Jelly Cube", {-1.6f, 2.4f, 0.0f}, 1.1f, 5, 2e-6,
+         {0.35f, 0.85f, 0.45f}, {0.0, 0.0, 0.0}},
+        {"Soft Jelly", {0.1f, 3.1f, 0.3f}, 0.9f, 4, 8e-6,
+         {0.95f, 0.55f, 0.30f}, {0.6, 0.0, 0.0}},
+        {"Crate Jelly", {1.8f, 2.6f, 0.0f}, 0.95f, 5, 3e-6,
+         {0.40f, 0.60f, 0.95f}, {0.0, 0.0, 0.0}},
+    };
+    for (const auto& jelly : jellies) {
+        Entity& entity = scene.create(jelly.name);
+        entity.transform.position = jelly.position;
+        entity.material.albedo = {jelly.colour, 1.0f};
+        entity.material.roughness = 0.35f;
+        physics::SoftBodyComponent soft;
+        soft.definition.size = {jelly.size, jelly.size, jelly.size};
+        soft.definition.resolution = jelly.resolution;
+        soft.definition.compliance = jelly.compliance;
+        soft.definition.initialVelocity = jelly.velocity;
+        entity.softBody = soft;
+        entity.mesh = physics::makeSoftBodyPreviewMesh(soft);
+    }
+    return scene;
+}
+
+// A single-column box tower (manifold contacts + warm starting keep it
+// standing) with a capsule dropped beside it.
+Scene makeStackDemo() {
+    Scene scene = makePhysicsBase("Physics: Box Stack", true);
+    scene.camera.transform.position = {0.0f, 3.4f, 10.0f};
+    scene.camera.lookAt({0.0f, 2.4f, 0.0f});
+    const glm::vec3 colours[] = {{0.85f, 0.40f, 0.25f}, {0.30f, 0.60f, 0.90f},
+                                 {0.40f, 0.80f, 0.45f}, {0.95f, 0.75f, 0.30f}};
+    for (int i = 0; i < 7; ++i) {
+        physics::PhysicsComponent box;
+        box.shape = physics::ShapeType::Box;
+        box.halfExtents = {0.42, 0.42, 0.42};
+        box.mass = 1.0;
+        box.restitution = 0.02;
+        box.friction = 0.85;
+        addBody(scene, "Cube", "Tower Box " + std::to_string(i + 1),
+                {(i % 2 == 0 ? 0.015f : -0.015f),
+                 0.43f + static_cast<float>(i) * 0.845f, 0.0f},
+                0.84f, colours[i % 4], box);
+    }
+    physics::PhysicsComponent capsule;
+    capsule.shape = physics::ShapeType::Capsule;
+    capsule.radius = 0.32;
+    capsule.capsuleHalfHeight = 0.45;
+    capsule.mass = 1.2;
+    capsule.restitution = 0.35;
+    capsule.friction = 0.5;
+    capsule.initialAngularVelocity = {0.0, 0.0, 1.4};
+    Entity& capsuleEntity = addBody(scene, "Cylinder", "Capsule", {2.4f, 2.6f, 0.0f},
+                                    1.0f, {0.80f, 0.40f, 0.85f}, capsule);
+    capsuleEntity.transform.scale = {0.64f, 1.54f, 0.64f};
+    capsuleEntity.transform.setEulerDegrees({0.0f, 0.0f, 55.0f});
+    physics::PhysicsComponent ball = dynamicSphere(0.3, 0.8);
+    ball.initialVelocity = {-3.2, 1.2, 0.0};
+    ball.allowSleep = true;
+    addBody(scene, "Sphere", "Wrecking Ball", {3.6f, 4.6f, 0.0f}, 0.6f,
+            {0.90f, 0.85f, 0.80f}, ball);
+    return scene;
+}
+
 class SandboxExperiment final : public Experiment {
 public:
     Application* app = nullptr;
@@ -653,7 +882,7 @@ int main(int argc, char** argv) {
         // --model P       import a glTF/GLB model into the scene at the origin
         // --exposure X    override exposure (tone mapping input multiplier)
         // --tonemap M     override tone mapping: aces | reinhard | none
-        // --physics-demo D  orbit | figure-eight | fountain | pile
+        // --physics-demo D  orbit | figure-eight | fountain | pile | chain | cloth | soft | stack
         // --play          enter play mode immediately (physics runs)
         // --screenshot-after N  capture the screenshot on frame N
         for (int i = 1; i < argc; ++i) {
@@ -676,7 +905,9 @@ int main(int argc, char** argv) {
             } else if (argument == "--physics-demo") {
                 physicsDemo = value;
                 ok = physicsDemo == "orbit" || physicsDemo == "figure-eight" ||
-                     physicsDemo == "fountain" || physicsDemo == "pile";
+                     physicsDemo == "fountain" || physicsDemo == "pile" ||
+                     physicsDemo == "chain" || physicsDemo == "cloth" ||
+                     physicsDemo == "soft" || physicsDemo == "stack";
             } else if (argument == "--screenshot-after") {
                 ok = std::from_chars(value.data(), value.data() + value.size(),
                                      screenshotAfter)
@@ -698,7 +929,7 @@ int main(int argc, char** argv) {
                 std::fputs("Usage: nebula_sandbox [--frames N] [--screenshot path.ppm] "
                            "[--scene path.nebula] [--model path.gltf|path.glb] "
                            "[--exposure X] [--tonemap aces|reinhard|none] "
-                           "[--physics-demo orbit|figure-eight|fountain|pile] [--play] "
+                           "[--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack] [--play] "
                            "[--screenshot-after N]\n",
                            stderr);
                 return 1;
@@ -720,7 +951,11 @@ int main(int argc, char** argv) {
                 experiment.scene = physicsDemo == "orbit"         ? makeOrbitDemo()
                                    : physicsDemo == "figure-eight" ? makeFigureEightDemo()
                                    : physicsDemo == "fountain"     ? makeFountainDemo()
-                                                                   : makePileDemo();
+                                   : physicsDemo == "pile"         ? makePileDemo()
+                                   : physicsDemo == "chain"        ? makeChainDemo()
+                                   : physicsDemo == "cloth"        ? makeClothDemo()
+                                   : physicsDemo == "soft"         ? makeSoftDemo()
+                                                                   : makeStackDemo();
                 experiment.editor.scene = &experiment.scene;
                 log::info("Physics demo '{}': {} entities (Tab or --play to simulate)",
                           physicsDemo, experiment.scene.size());

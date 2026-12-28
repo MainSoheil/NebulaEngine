@@ -1,0 +1,21 @@
+# M8 ball-socket pendulum chain. Run: nebula_sandbox --scene assets/scenes/physics-chain.nebula --play
+nebula-scene 1
+clear 0.015 0.02 0.035 1
+ambient 0.03 0.035 0.045
+fog 0.36 0.47 0.66 0.007
+environment sky 1 zenith 0.02 0.07 0.3 horizon 0.36 0.5 0.72 ground 0.14 0.12 0.1 skyIntensity 1 ambientIntensity 0.42
+post toneMapping aces exposure 1
+physicsSettings gravity 0 -9.81 0 nBody 0 integrator leapfrog fixedDt 0.0083333
+scene "Physics Chain"
+camera position 0 3 10.5 yaw 0 pitch -5 fov 60 near 0.1 far 500
+entity "Ground" mesh Plane scale 60 1 60 albedo 0.45 0.48 0.55 1 roughness 0.95 physics static plane friction 0.8 restitution 0.2
+entity "Anchor Beam" mesh Cube position 0 4.7 0 scale 6.4 0.24 0.24 albedo 0.35 0.32 0.3 1 roughness 0.7 physics static box halfExtents 3.2 0.12 0.12
+entity "Link 1" mesh Sphere position -2.042 4.325 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "" jointAnchor -0.1578 0.2252 0 jointTargetAnchor -2.2 4.55 0
+entity "Link 2" mesh Sphere position -1.726 3.874 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 1" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Link 3" mesh Sphere position -1.411 3.424 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 2" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Link 4" mesh Sphere position -1.095 2.973 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 3" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Link 5" mesh Sphere position -0.7794 2.523 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 4" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Link 6" mesh Sphere position -0.4637 2.073 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 5" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Link 7" mesh Sphere position -0.148 1.622 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 6" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Bob" mesh Sphere position 0.1677 1.172 0 scale 0.62 0.62 0.62 albedo 0.9 0.35 0.25 1 roughness 0.45 physics dynamic sphere radius 0.31 mass 4 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 7" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
+entity "Sun" light directional color 1 0.95 0.85 intensity 3.2 direction 0.45 -1 0.3 castShadow 1 shadowMapSize 2048 shadowExtent 10 shadowBias 0.0005 shadowNormalBias 0.03 shadowFilterRadius 1.5
