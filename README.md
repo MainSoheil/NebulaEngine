@@ -1,7 +1,7 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.7** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.8** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
@@ -16,9 +16,13 @@ statistics with GPU timestamp timing, glTF/GLB model importing
 (vendored cgltf, ADR 0007; hierarchy, packed-ORM unpacking, alpha
 modes, double-sided materials), a double-precision physics foundation
 (M7: leapfrog/Euler integrators, uniform + N-body gravity with disclosed
-softening, sphere/box/plane contacts with restitution/friction/sleeping,
-rigid-body rotation, energy/momentum diagnostics, editor inspector +
-profiler integration), and screenshots.
+softening, contacts with restitution/friction/sleeping, rigid-body
+rotation, energy/momentum diagnostics) with simulation depth (M8:
+distance/ball-socket/hinge/prismatic/spring joints with limits and
+breakable thresholds, box-box clipping manifolds, capsule shape, swept
+CCD, XPBD cloth with wind/pins and pressure soft bodies rendered as
+dynamic meshes, joint/cloth/soft editor authoring + profiler
+diagnostics), and screenshots.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -49,8 +53,9 @@ Prerequisites and troubleshooting: [docs/tutorial/02-setup.md](docs/tutorial/02-
 another). Dockable panels: viewport (click select, drag gizmo handles,
 `1/2/3` translate/rotate/scale, Right Mouse look, `WASD`+`Q/E` move, `F`
 focus), hierarchy (drag to reparent), inspector (transform/mesh/material/
-light/physics), asset browser, console, profiler (incl. physics energy/
-momentum diagnostics during Play). Toolbar: save/load, Play/Pause/
+light/physics/joints/cloth/soft body), asset browser, console, profiler
+(incl. physics energy/momentum, joint constraint error and cloth/soft
+diagnostics during Play). Toolbar: save/load, Play/Pause/
 Step/Stop with snapshot isolation, local/world gizmo axes, snapping,
 grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
 [docs/tutorial/14-visual-editor.md](docs/tutorial/14-visual-editor.md).
@@ -72,8 +77,11 @@ CLI: `--frames N` smoke run (exit 0 = no validation errors),
 `--screenshot out.ppm`, `--scene file.nebula`, `--exposure X`,
 `--tonemap aces|reinhard|none`, `--model file.gltf|file.glb` (import
 into the demo scene; try `assets/models/nebula-sample.gltf`),
-`--physics-demo orbit|figure-eight|fountain|pile` with `--play` to
-simulate immediately. Physics: [docs/tutorial/17-physics.md](docs/tutorial/17-physics.md).
+`--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack`
+with `--play` to simulate immediately. Physics:
+[docs/tutorial/17-physics.md](docs/tutorial/17-physics.md) and
+[docs/tutorial/18-constraints-cloth-soft.md](docs/tutorial/18-constraints-cloth-soft.md).
+Scene files: `assets/scenes/physics-{orbit,pile,chain,cloth,soft}.nebula`.
 In the editor, models in the Assets panel can be placed into the scene
 (undoable); see [docs/tutorial/16-model-importing.md](docs/tutorial/16-model-importing.md).
 
@@ -89,7 +97,7 @@ examples/physics-orbit/  headless physics experiment (no window/GPU)
 assets/shaders/          GLSL sources
 assets/models/           sample glTF model (generated, see tools/)
 tests/                   GPU-free unit tests
-docs/tutorial/           16-part tutorial & developer guide
+docs/tutorial/           18-part tutorial & developer guide
 third_party/stb/         vendored stb_image (public domain)
 third_party/imgui/       vendored Dear ImGui 1.91.8 docking (MIT)
 third_party/cgltf/       vendored cgltf 1.15 (MIT)

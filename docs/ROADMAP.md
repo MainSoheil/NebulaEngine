@@ -65,10 +65,20 @@ the editor profiler, physics components in inspector + scene files,
 edit/play snapshot stepping, sandbox demos (orbit, figure-eight, fountain,
 pile), headless orbit example, measured performance table. Tutorial 17.
 
+**M8 – Simulation depth (0.8).** Joints (distance/ball-socket/hinge/
+prismatic/spring, limits, breakable) as constraint rows in the contact
+solver loop, box-box clipping manifolds + speculative contacts, capsule
+shape, swept CCD, XPBD cloth (pins/wind/one-way collision) and pressure
+soft bodies, dynamic-mesh rendering with deferred GPU buffer retirement,
+joint/cloth/soft authoring in inspector + scene files, profiler
+diagnostics (constraint error, cloth/soft stats), sandbox demos
+(chain/cloth/soft/stack), measured performance table. Tutorial 18,
+ADR 0009. Deferred by design: joint motors, two-way coupling, tearing,
+fluids, state interpolation.
+
 ## Next (dependency order)
-- **M8 – Simulation depth.** Joints/constraints, contact manifolds,
-  CCD, springs/cloth, soft bodies; previous/current state interpolation.
-- **M9 – Compute.** GPU particles; instanced rendering for large counts.
+- **M9 – Compute.** GPU particles; instanced rendering for large counts;
+  streaming buffers for dynamic meshes.
 - **M10+** Fluids, post-processing (bloom, SSAO, DOF), MSAA, LOD, audio.
 
 ## Rules

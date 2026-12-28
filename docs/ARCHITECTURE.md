@@ -1,4 +1,4 @@
-# Architecture (as of version 0.7)
+# Architecture (as of version 0.8)
 
 ## Modules and dependencies
 
@@ -24,15 +24,25 @@ scene ──buildFrame()──> FrameData ──> renderer        plain data, no
   converts to MeshData/Material/Entity. The renderer never depends on the
   importer; scene files reference imported models by path+node+primitive
   and re-import on load, applying saved material overrides.
-- Physics (M7, ADR 0008) is renderer-free: `nebula/physics/Physics.hpp`
-  (double-precision `PhysicsWorld`, leapfrog KDK / semi-implicit Euler,
-  uniform + softened N-body gravity, sweep-and-prune broadphase,
-  sequential-impulse sphere/box/plane contacts, sleeping, diagnostics)
-  plus `PhysicsScene.hpp` (`ScenePhysics` bridge). `PhysicsComponent` is
-  authored data on `Entity` (inspector + serialization); simulation state
-  lives only in the world. `Editor::play()` builds the bridge from the
-  runtime snapshot, front-ends step it from `fixedUpdate`, `stop()`
-  discards it.
+- Physics (M7, ADR 0008; M8 simulation depth, ADR 0009) is renderer-free:
+  `nebula/physics/Physics.hpp` (double-precision `PhysicsWorld`, leapfrog
+  KDK / semi-implicit Euler, uniform + softened N-body gravity,
+  sweep-and-prune broadphase, sequential-impulse contacts with box-box
+  clipping manifolds and speculative margin, capsule shape, swept CCD,
+  sleeping, diagnostics) plus `Deformable.cpp` (XPBD cloth and pressure
+  soft bodies, one-way coupled to rigid bodies) and `PhysicsScene.hpp`
+  (`ScenePhysics` bridge). Hard joints are constraint rows in the same
+  velocity loop as contacts; springs are force elements.
+  `PhysicsComponent`/`JointComponent`/`ClothComponent`/`SoftBodyComponent`
+  are authored data on `Entity` (inspector + serialization, joint targets
+  by name/id); simulation state lives only in the world. `Editor::play()`
+  builds the bridge from the runtime snapshot — bodies first, then
+  joints/cloth/soft, because `PhysicsWorld::clear()` wipes all of them —
+  front-ends step it from `fixedUpdate`, `stop()` discards it. Cloth/soft
+  entities get a dynamic mesh in the runtime scene (world-space vertices,
+  identity transform, version bump per write-back; the renderer retires
+  replaced GPU buffers for one frame instead of `waitIdle`, and the mesh
+  keeps one cache id for its whole life).
 - The visual editor (`editor/`, M4) is a separate executable behind
   `NEBULA_BUILD_EDITOR`. Panels include `<imgui.h>` and call
   `nebula::Editor`; the SDL3/Vulkan ImGui backends and the offscreen

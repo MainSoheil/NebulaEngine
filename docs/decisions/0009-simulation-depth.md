@@ -1,7 +1,8 @@
-# ADR 0009: Simulation depth architecture (M8, part 1: physics core)
+# ADR 0009: Simulation depth architecture (M8)
 
-Status: draft from the M8 core work; editor/sandbox/docs integration
-(part 2) may amend authoring details, not the solver decisions below.
+Status: accepted. Part 1 (physics core) and part 2 (scene/editor
+integration, demos, docs) both landed in v0.8; the authoring decisions
+are recorded at the end.
 
 ## Decision
 
@@ -126,13 +127,39 @@ error, solver iterations used, CCD clamp count, and per-cloth /
 per-soft-body stats vectors. `Joint` exposes angle/translation/
 length/error/lastForce for inspector display.
 
+## Authoring and dynamic meshes (part 2)
+
+Authored data follows the PhysicsComponent pattern: `JointComponent`
+(vector on Entity, target by name with an editor id fast-path, empty
+target = world frame, local anchors/axes), `ClothComponent` and
+`SoftBodyComponent` (definition plus entity-transform placement: cloth
+origin/right/down and soft centre/size come from the transform at Play).
+`ScenePhysics::rebuild` builds bodies, then joints, then cloth/soft —
+`PhysicsWorld::clear()` wipes all of them, so order matters — and warns
+instead of crashing on a joint whose owner/target has no body.
+Serialization appends joint/cloth/soft keys after the physics keys
+(older builds stop at the first unknown key and keep the rest), joint
+targets by name like parents; cloth/soft entities write no mesh name
+because the preview mesh is regenerated from the component on load.
+
+Dynamic mesh path: the runtime entity gets one `MeshData` for the whole
+Play session; each write-back fills world-space float vertices/normals
+from particle doubles, resets the entity transform to identity, and
+bumps the mesh version (the renderer's re-upload signal). A fresh mesh
+id per frame was rejected: the GPU mesh cache never evicts, so it would
+leak an entry per frame. Version bump previously triggered `waitIdle`
+in the renderer, which the per-frame rule forbids; replaced buffers are
+now retired and destroyed one `prepareUploads()` later, after both
+frame slots' fences have been waited on. The upload remains a
+synchronous staging copy — measured fine at demo sizes (mixed demo
+scene 1.82 ms/step CPU physics, Linux -O2 probe; see tutorial 18 for
+the table) — and a streaming buffer is M9 work. Snapshot isolation is
+tested with joints + cloth + soft together: authored transforms and
+preview meshes are never written.
+
 ## Deferred, by design
 
 Joint motors, gear/pulley joints, two-way cloth/soft coupling,
 cloth tearing, soft-body fracture, fluids, GPU particles (M9),
-compound shapes, triggers, Barnes-Hut. Editor authoring for
-joints/cloth/soft, sandbox demos, dynamic-mesh rendering wiring,
-serialization of joints/deformables and tutorial text are M8 part 2;
-the core API they build on is `add*Joint` world-space helpers,
-`JointDefinition` (local anchors/axes, serialisable form),
-`addCloth`/`addSoftBody` definitions, and the mesh-data accessors.
+compound shapes, triggers, Barnes-Hut, previous/current state
+interpolation.

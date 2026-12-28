@@ -7,7 +7,7 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.7: scene/entities, primitives, PBR materials with six
+Current version 0.8: scene/entities, primitives, PBR materials with six
 texture maps (stb_image + procedural, ADR 0004), 3 light types with
 directional shadow mapping, analytic sky + SH environment lighting, HDR
 RGBA16F pipeline with ACES/Reinhard tone mapping + exposure (ADR 0006),
@@ -17,11 +17,16 @@ stats with GPU timestamps, glTF/GLB model importing (vendored cgltf
 1.15, ADR 0007; asset layer produces MeshData/Material/Scene, scene
 files reference models by path+node+primitive), physics foundation
 (M7, ADR 0008: double-precision bodies, leapfrog KDK default, uniform +
-N-body gravity with disclosed softening, sphere/box/plane sequential-
-impulse contacts, sleeping, diagnostics; PhysicsComponent on Entity,
-ScenePhysics bridge built at Play from the runtime snapshot), screenshots.
-Next: M8+ simulation depth (joints/constraints, cloth/soft/fluids, GPU
-particles) — see docs/ROADMAP.md. Tutorial: docs/tutorial/ (17 parts).
+N-body gravity with disclosed softening, sequential-impulse contacts,
+sleeping, diagnostics) and simulation depth (M8, ADR 0009: joints with
+limits/breakable thresholds in the contact solver loop, box-box clipping
+manifolds, capsule, swept CCD, XPBD cloth + pressure soft bodies with
+one-way coupling; JointComponent/ClothComponent/SoftBodyComponent on
+Entity, ScenePhysics builds them after bodies at Play and writes dynamic
+meshes via version bump — renderer retires replaced buffers, never
+waitIdle per frame; soft compliance must stay >= ~1e-6), screenshots.
+Next: M9 compute (GPU particles, instancing, streaming dynamic buffers)
+— see docs/ROADMAP.md. Tutorial: docs/tutorial/ (18 parts).
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.
