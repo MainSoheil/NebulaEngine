@@ -1,4 +1,4 @@
-# Architecture (as of version 0.6)
+# Architecture (as of version 0.7)
 
 ## Modules and dependencies
 
@@ -24,8 +24,15 @@ scene ──buildFrame()──> FrameData ──> renderer        plain data, no
   converts to MeshData/Material/Entity. The renderer never depends on the
   importer; scene files reference imported models by path+node+primitive
   and re-import on load, applying saved material overrides.
-- Physics does not exist yet; it will plug into `fixedUpdate` and stay
-  renderer-free.
+- Physics (M7, ADR 0008) is renderer-free: `nebula/physics/Physics.hpp`
+  (double-precision `PhysicsWorld`, leapfrog KDK / semi-implicit Euler,
+  uniform + softened N-body gravity, sweep-and-prune broadphase,
+  sequential-impulse sphere/box/plane contacts, sleeping, diagnostics)
+  plus `PhysicsScene.hpp` (`ScenePhysics` bridge). `PhysicsComponent` is
+  authored data on `Entity` (inspector + serialization); simulation state
+  lives only in the world. `Editor::play()` builds the bridge from the
+  runtime snapshot, front-ends step it from `fixedUpdate`, `stop()`
+  discards it.
 - The visual editor (`editor/`, M4) is a separate executable behind
   `NEBULA_BUILD_EDITOR`. Panels include `<imgui.h>` and call
   `nebula::Editor`; the SDL3/Vulkan ImGui backends and the offscreen
@@ -50,7 +57,7 @@ Each frame:
 with it for smooth motion at any frame rate. After a stall at most 16 steps run; the
 rest of the backlog is dropped.
 
-Physics will plug into step 3 and must not include renderer headers.
+Physics plugs into step 3 (`Editor::stepPhysics`) and includes no renderer headers.
 
 ## Vulkan objects and ownership
 

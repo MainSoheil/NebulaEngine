@@ -1,7 +1,7 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.6** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.7** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
@@ -14,7 +14,11 @@ profiler, visual gizmos, undo/redo) on top of a tested editor core with
 picking and real edit/play scene isolation, text scene files, render
 statistics with GPU timestamp timing, glTF/GLB model importing
 (vendored cgltf, ADR 0007; hierarchy, packed-ORM unpacking, alpha
-modes, double-sided materials), and screenshots.
+modes, double-sided materials), a double-precision physics foundation
+(M7: leapfrog/Euler integrators, uniform + N-body gravity with disclosed
+softening, sphere/box/plane contacts with restitution/friction/sleeping,
+rigid-body rotation, energy/momentum diagnostics, editor inspector +
+profiler integration), and screenshots.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -45,7 +49,8 @@ Prerequisites and troubleshooting: [docs/tutorial/02-setup.md](docs/tutorial/02-
 another). Dockable panels: viewport (click select, drag gizmo handles,
 `1/2/3` translate/rotate/scale, Right Mouse look, `WASD`+`Q/E` move, `F`
 focus), hierarchy (drag to reparent), inspector (transform/mesh/material/
-light), asset browser, console, profiler. Toolbar: save/load, Play/Pause/
+light/physics), asset browser, console, profiler (incl. physics energy/
+momentum diagnostics during Play). Toolbar: save/load, Play/Pause/
 Step/Stop with snapshot isolation, local/world gizmo axes, snapping,
 grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
 [docs/tutorial/14-visual-editor.md](docs/tutorial/14-visual-editor.md).
@@ -66,7 +71,9 @@ grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
 CLI: `--frames N` smoke run (exit 0 = no validation errors),
 `--screenshot out.ppm`, `--scene file.nebula`, `--exposure X`,
 `--tonemap aces|reinhard|none`, `--model file.gltf|file.glb` (import
-into the demo scene; try `assets/models/nebula-sample.gltf`).
+into the demo scene; try `assets/models/nebula-sample.gltf`),
+`--physics-demo orbit|figure-eight|fountain|pile` with `--play` to
+simulate immediately. Physics: [docs/tutorial/17-physics.md](docs/tutorial/17-physics.md).
 In the editor, models in the Assets panel can be placed into the scene
 (undoable); see [docs/tutorial/16-model-importing.md](docs/tutorial/16-model-importing.md).
 
@@ -74,10 +81,11 @@ In the editor, models in the Assets panel can be placed into the scene
 
 ```
 engine/include/nebula/   public API (no SDL or Vulkan headers)
-engine/src/              core, platform/sdl, renderer/vulkan, scene, editor, assets
+engine/src/              core, platform/sdl, renderer/vulkan, scene, editor, assets, physics
 sandbox/                 demo scene + keyboard/mouse editor front-end
 editor/                  Dear ImGui visual editor (nebula_editor)
 examples/minimal/        copy-me starter project
+examples/physics-orbit/  headless physics experiment (no window/GPU)
 assets/shaders/          GLSL sources
 assets/models/           sample glTF model (generated, see tools/)
 tests/                   GPU-free unit tests

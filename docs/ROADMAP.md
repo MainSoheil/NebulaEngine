@@ -54,13 +54,22 @@ sandbox `--model`, scene files referencing models by path+node+primitive,
 generated sample model, import warnings instead of crashes. Animation,
 skins, morphs, Draco and KTX2 deferred. Tutorial part 16.
 
+**M7 – Physics foundation (0.7).** Vulkan-free double-precision module
+(ADR 0008): dynamic/kinematic/static sphere/box/plane bodies, uniform +
+softened N-body gravity, leapfrog KDK (default) and semi-implicit Euler
+integrators with measured conservation oracles, fixed-timestep accumulator
+with pause/single-step, sweep-and-prune broadphase, sequential-impulse
+contacts (restitution, Coulomb friction, positional correction, sleeping),
+rigid-body rotation with inertia tensors, energy/momentum diagnostics in
+the editor profiler, physics components in inspector + scene files,
+edit/play snapshot stepping, sandbox demos (orbit, figure-eight, fountain,
+pile), headless orbit example, measured performance table. Tutorial 17.
+
 ## Next (dependency order)
-- **M7 – Physics base.** Vulkan-free module: particles, gravity, orbits,
-  previous/current state interpolation, tests; sandbox simulation scenes.
-- **M8 – Collisions and rigid bodies.**
+- **M8 – Simulation depth.** Joints/constraints, contact manifolds,
+  CCD, springs/cloth, soft bodies; previous/current state interpolation.
 - **M9 – Compute.** GPU particles; instanced rendering for large counts.
-- **M10+** Cloth, soft bodies, fluids, post-processing (bloom, SSAO, DOF),
-  MSAA, LOD, audio.
+- **M10+** Fluids, post-processing (bloom, SSAO, DOF), MSAA, LOD, audio.
 
 ## Rules
 One milestone at a time; each lands built, tested, documented and demoed.

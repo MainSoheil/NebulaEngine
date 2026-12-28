@@ -7,7 +7,7 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.6: scene/entities, primitives, PBR materials with six
+Current version 0.7: scene/entities, primitives, PBR materials with six
 texture maps (stb_image + procedural, ADR 0004), 3 light types with
 directional shadow mapping, analytic sky + SH environment lighting, HDR
 RGBA16F pipeline with ACES/Reinhard tone mapping + exposure (ADR 0006),
@@ -15,15 +15,21 @@ editor core with edit/play snapshot isolation, Dear ImGui visual editor
 (vendored 1.91.8 docking, ADR 0005, NEBULA_BUILD_EDITOR), serialization,
 stats with GPU timestamps, glTF/GLB model importing (vendored cgltf
 1.15, ADR 0007; asset layer produces MeshData/Material/Scene, scene
-files reference models by path+node+primitive), screenshots. Next:
-M7 physics base — see docs/ROADMAP.md. Tutorial: docs/tutorial/
-(16 parts).
+files reference models by path+node+primitive), physics foundation
+(M7, ADR 0008: double-precision bodies, leapfrog KDK default, uniform +
+N-body gravity with disclosed softening, sphere/box/plane sequential-
+impulse contacts, sleeping, diagnostics; PhysicsComponent on Entity,
+ScenePhysics bridge built at Play from the runtime snapshot), screenshots.
+Next: M8+ simulation depth (joints/constraints, cloth/soft/fluids, GPU
+particles) — see docs/ROADMAP.md. Tutorial: docs/tutorial/ (17 parts).
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.
   `VulkanBridge` is the sole file knowing both. Public headers include neither.
 - Physics, scene and editor code never depend on Vulkan or SDL; they meet the
-  renderer only through FrameData. Editor operations land in nebula::Editor
+  renderer only through FrameData. Physics state is double precision; float
+  only at the ScenePhysics write-back boundary. Authored physics data lives
+  in PhysicsComponent; simulation state lives in PhysicsWorld. Editor operations land in nebula::Editor
   with a test before any UI binds to them (ADR 0002).
 - Shaders: edit assets/shaders/*.vert|frag; CMake compiles+embeds SPIR-V.
   Keep FrameUniform/PushConstants layouts in sync with GLSL (static_asserts).
