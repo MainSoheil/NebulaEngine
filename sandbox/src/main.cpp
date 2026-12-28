@@ -424,7 +424,7 @@ Scene makeChainDemo() {
     physics::PhysicsComponent beam;
     beam.type = physics::BodyType::Static;
     beam.shape = physics::ShapeType::Box;
-    beam.halfExtents = {3.2, 0.12, 0.12};
+    beam.halfExtents = {0.5, 0.5, 0.5}; // x entity scale 6.4/0.24/0.24
     Entity& beamEntity = addBody(scene, "Cube", "Anchor Beam", {0.0f, 4.7f, 0.0f},
                                  1.0f, {0.35f, 0.32f, 0.30f}, beam);
     beamEntity.transform.scale = {6.4f, 0.24f, 0.24f};
@@ -496,8 +496,8 @@ Scene makeClothDemo() {
     physics::PhysicsComponent pole;
     pole.type = physics::BodyType::Static;
     pole.shape = physics::ShapeType::Capsule;
-    pole.radius = 0.05;
-    pole.capsuleHalfHeight = 1.9;
+    pole.radius = 0.5;              // x entity scale 0.1 -> 0.05 m
+    pole.capsuleHalfHeight = 0.5;   // x entity scale 3.9 -> 1.95 m
     Entity& poleEntity = addBody(scene, "Cylinder", "Flag Pole", {-2.6f, 1.95f, 0.0f},
                                  1.0f, {0.55f, 0.55f, 0.60f}, pole);
     poleEntity.transform.scale = {0.1f, 3.9f, 0.1f};
@@ -522,7 +522,7 @@ Scene makeClothDemo() {
     physics::PhysicsComponent crate;
     crate.type = physics::BodyType::Static;
     crate.shape = physics::ShapeType::Box;
-    crate.halfExtents = {0.85, 0.68, 0.85};
+    crate.halfExtents = {0.5, 0.5, 0.5}; // x entity scale 1.7/1.36/1.7
     crate.friction = 0.9;
     Entity& crateEntity = addBody(scene, "Cube", "Drape Crate", {1.9f, 0.68f, 0.0f},
                                   1.0f, {0.35f, 0.55f, 0.90f}, crate);
@@ -552,7 +552,7 @@ Scene makeSoftDemo() {
     physics::PhysicsComponent crate;
     crate.type = physics::BodyType::Static;
     crate.shape = physics::ShapeType::Box;
-    crate.halfExtents = {0.7, 0.35, 0.7};
+    crate.halfExtents = {0.5, 0.5, 0.5}; // x entity scale 1.4/0.7/1.4
     crate.friction = 0.8;
     Entity& crateEntity = addBody(scene, "Cube", "Crate", {1.8f, 0.35f, 0.0f}, 1.0f,
                                   {0.55f, 0.42f, 0.30f}, crate);
@@ -612,8 +612,8 @@ Scene makeStackDemo() {
     }
     physics::PhysicsComponent capsule;
     capsule.shape = physics::ShapeType::Capsule;
-    capsule.radius = 0.32;
-    capsule.capsuleHalfHeight = 0.45;
+    capsule.radius = 0.5;           // x entity scale 0.64 -> 0.32 m
+    capsule.capsuleHalfHeight = 0.29; // x entity scale 1.54 -> 0.45 m
     capsule.mass = 1.2;
     capsule.restitution = 0.35;
     capsule.friction = 0.5;

@@ -9,7 +9,7 @@ physicsSettings gravity 0 -9.81 0 nBody 0 integrator leapfrog fixedDt 0.0083333
 scene "Physics Chain"
 camera position 0 3 10.5 yaw 0 pitch -5 fov 60 near 0.1 far 500
 entity "Ground" mesh Plane scale 60 1 60 albedo 0.45 0.48 0.55 1 roughness 0.95 physics static plane friction 0.8 restitution 0.2
-entity "Anchor Beam" mesh Cube position 0 4.7 0 scale 6.4 0.24 0.24 albedo 0.35 0.32 0.3 1 roughness 0.7 physics static box halfExtents 3.2 0.12 0.12
+entity "Anchor Beam" mesh Cube position 0 4.7 0 scale 6.4 0.24 0.24 albedo 0.35 0.32 0.3 1 roughness 0.7 physics static box halfExtents 0.5 0.5 0.5
 entity "Link 1" mesh Sphere position -2.042 4.325 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "" jointAnchor -0.1578 0.2252 0 jointTargetAnchor -2.2 4.55 0
 entity "Link 2" mesh Sphere position -1.726 3.874 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 1" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
 entity "Link 3" mesh Sphere position -1.411 3.424 0 scale 0.34 0.34 0.34 albedo 0.75 0.78 0.85 1 roughness 0.45 physics dynamic sphere radius 0.17 mass 0.5 friction 0.6 restitution 0.1 allowSleep 0 joint ballSocket jointTarget "Link 2" jointAnchor -0.1578 0.2252 0 jointTargetAnchor 0.1578 -0.2252 0
