@@ -134,6 +134,7 @@ const char* shapeTypeName(physics::ShapeType shape) {
     case physics::ShapeType::Sphere: return "sphere";
     case physics::ShapeType::Box: return "box";
     case physics::ShapeType::Plane: return "plane";
+    case physics::ShapeType::Capsule: return "capsule";
     }
     return "sphere";
 }
@@ -345,14 +346,14 @@ std::string serializeScene(const Scene& scene) {
                 "planeNormal {:.6g} {:.6g} {:.6g} restitution {:.6g} friction {:.6g} "
                 "gravityScale {:.6g} linearDamping {:.6g} angularDamping {:.6g} "
                 "velocity {:.6g} {:.6g} {:.6g} angularVelocity {:.6g} {:.6g} {:.6g} "
-                "collide {} allowSleep {}",
+                "collide {} allowSleep {} capsuleHalfHeight {:.6g}",
                 bodyTypeName(c.type), shapeTypeName(c.shape), c.mass, c.radius,
                 c.halfExtents.x, c.halfExtents.y, c.halfExtents.z, c.planeNormal.x,
                 c.planeNormal.y, c.planeNormal.z, c.restitution, c.friction,
                 c.gravityScale, c.linearDamping, c.angularDamping, c.initialVelocity.x,
                 c.initialVelocity.y, c.initialVelocity.z, c.initialAngularVelocity.x,
                 c.initialAngularVelocity.y, c.initialAngularVelocity.z,
-                c.collide ? 1 : 0, c.allowSleep ? 1 : 0);
+                c.collide ? 1 : 0, c.allowSleep ? 1 : 0, c.capsuleHalfHeight);
         }
         out << '\n';
     }
@@ -611,9 +612,10 @@ Scene deserializeScene(const std::string& text) {
                                      : type == "kinematic" ? physics::BodyType::Kinematic
                                                            : physics::BodyType::Dynamic;
                     const std::string shape = reader.next();
-                    component.shape = shape == "box"    ? physics::ShapeType::Box
-                                      : shape == "plane" ? physics::ShapeType::Plane
-                                                         : physics::ShapeType::Sphere;
+                    component.shape = shape == "box"      ? physics::ShapeType::Box
+                                      : shape == "plane"   ? physics::ShapeType::Plane
+                                      : shape == "capsule" ? physics::ShapeType::Capsule
+                                                           : physics::ShapeType::Sphere;
                     entity.physics = component;
                 } else if (key == "mass" && entity.physics)
                     entity.physics->mass = reader.numberDouble();
@@ -645,6 +647,8 @@ Scene deserializeScene(const std::string& text) {
                     entity.physics->collide = reader.number() != 0.0f;
                 else if (key == "allowSleep" && entity.physics)
                     entity.physics->allowSleep = reader.number() != 0.0f;
+                else if (key == "capsuleHalfHeight" && entity.physics)
+                    entity.physics->capsuleHalfHeight = reader.numberDouble();
                 else {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line

@@ -37,6 +37,10 @@ void ScenePhysics::rebuild(Scene& scene) {
         if (component.shape == ShapeType::Sphere)
             component.radius *= std::max({std::abs(scale.x), std::abs(scale.y),
                                           std::abs(scale.z)});
+        if (component.shape == ShapeType::Capsule) {
+            component.radius *= std::max(std::abs(scale.x), std::abs(scale.z));
+            component.capsuleHalfHeight *= std::abs(scale.y);
+        }
         if (component.shape == ShapeType::Box)
             component.halfExtents *= Vec3{std::abs(scale.x), std::abs(scale.y),
                                           std::abs(scale.z)};
