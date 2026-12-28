@@ -1,17 +1,21 @@
 # Example Nebula scene file. Run: nebula_sandbox --scene examples/demo.nebula
+# M5: analytic sky + sky ambient, ACES tone mapping, and a shadow-casting
+# sun (shadowExtent frames the demo area instead of the whole ground plane).
 nebula-scene 1
 scene "Example Scene"
 clear 0.015 0.02 0.035 1
-ambient 0.12 0.13 0.16
-fog 0.015 0.02 0.035 0.012
+ambient 0.03 0.035 0.045
+fog 0.36 0.47 0.66 0.007
+environment sky 1 zenith 0.02 0.07 0.30 horizon 0.36 0.50 0.72 ground 0.14 0.12 0.1 skyIntensity 1 ambientIntensity 0.42
+post toneMapping aces exposure 1
 camera position 0 2.7 7.6 yaw 0 pitch -12 fov 60 near 0.1 far 500
-entity "Ground" mesh Plane scale 90 1 90 albedo 0.1 0.11 0.14 1 roughness 0.95
+entity "Ground" mesh Plane scale 90 1 90 albedo 0.42 0.45 0.52 1 roughness 0.95
 entity "Grid" mesh Grid position 0 0.01 0 unlit 1 editorOnly 1
 entity "Cube" mesh Cube position -1.6 0.5 0 rotation 0 25 0 albedo 0.75 0.25 0.18 1 roughness 0.45
 entity "Sphere" mesh Sphere position 0 0.5 0 albedo 0.85 0.87 0.9 1 roughness 0.18 metallic 1
 entity "Cone" mesh Cone position 1.6 0.5 0 albedo 0.2 0.65 0.35 1
 entity "Child Sphere" parent "Cube" mesh Sphere position 0 1.1 0 scale 0.45 0.45 0.45 albedo 0.95 0.75 0.2 1 metallic 0.9 roughness 0.25
-entity "Sun" light directional color 1 0.95 0.85 intensity 2.6 direction -0.45 -1 -0.35
+entity "Sun" light directional color 1 0.95 0.85 intensity 3.2 direction 0.45 -1 0.3 castShadow 1 shadowMapSize 2048 shadowExtent 10 shadowBias 0.0005 shadowNormalBias 0.03 shadowFilterRadius 1.5
 entity "Lamp" light point color 1 0.55 0.25 intensity 18 range 14 position 3.5 2.2 0
 entity "Textured Cube" mesh Cube position -3.2 0.5 2.2 rotation 0 20 0 albedo 1 1 1 1 roughness 0.9 baseColorMap "procedural:checker:256:4:0.85,0.3,0.2,1:0.95,0.85,0.7,1" normalMap "procedural:bump-normal:256:4:1.2" roughnessMap "procedural:checker:256:4:0.25,0.25,0.25,1:0.95,0.95,0.95,1" aoMap "procedural:radial:256:1,1,1,1:0.35,0.35,0.35,1"
 entity "Glow Cube" mesh Cube position 3.2 0.35 2.2 scale 0.7 0.7 0.7 albedo 0.05 0.05 0.05 1 emissive 1 0.45 0.1 2.5 emissiveMap "procedural:radial:256:1,0.9,0.6,1:0.05,0.01,0,1"

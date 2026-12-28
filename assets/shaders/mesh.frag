@@ -1,22 +1,38 @@
 #version 450
 // Nebula mesh fragment shader: a compact physically based lighting model
 // (GGX specular + Lambert diffuse, the same family as glTF's PBR) with up to
-// 8 directional/point/spot lights. Everything is linear; the sRGB swapchain
-// encodes the result for the display.
+// 8 directional/point/spot lights, one directional shadow map with PCF, and
+// image-based ambient from the analytic sky (M5). Everything is linear HDR;
+// the tone-mapping pass (tonemap.frag) forms the final display image.
 
 layout(location = 0) in vec3 inWorldPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec4 inColor;
 layout(location = 3) in vec2 inUv;
 
+// Must match FrameUniform in RendererImpl.hpp exactly (std140, every
+// member 16-byte aligned); the same block is declared in every shader.
 layout(set = 0, binding = 0) uniform Frame {
     mat4 view;
     mat4 projection;
-    vec4 cameraPosition;
-    vec4 ambient;
-    vec4 fog;
-    ivec4 lightCount;
+    mat4 invViewProjection;
+    mat4 shadowViewProjection;
+    vec4 cameraPosition; // xyz = world position
+    vec4 ambient;        // rgb = flat ambient colour
+    vec4 fog;            // rgb = fog colour, w = density (0 = off)
+    ivec4 lightCount;    // x = lights, y = shadow light index (-1 = none),
+                         // z = sky enabled, w = tone mapping mode
+    // Each light: position/type, direction/range, colour/intensity, spot cosines.
     vec4 lightData[32];
+    vec4 skyZenith;      // rgb = zenith colour, w = sky intensity
+    vec4 skyHorizon;     // rgb = horizon colour, w = ambient intensity
+    vec4 skyGround;      // rgb = ground colour
+    vec4 shadowParams;   // x = depth bias, y = normal bias (m),
+                         // z = PCF radius (texels), w = 1 / shadow map size
+    vec4 sunDirection;   // xyz = direction TO the sun, w = 1 if a sun exists
+    vec4 sunColor;       // rgb = sun colour, w = sun intensity
+    vec4 skySh[4];       // L0+L1 SH of sky radiance (rgb per coeff)
+    vec4 postParams;     // x = exposure, y = output is sRGB-encoded by HW
 } frame;
 
 layout(push_constant) uniform Push {
@@ -37,6 +53,13 @@ layout(set = 1, binding = 2) uniform sampler2D roughnessMap;
 layout(set = 1, binding = 3) uniform sampler2D metallicMap;
 layout(set = 1, binding = 4) uniform sampler2D aoMap;
 layout(set = 1, binding = 5) uniform sampler2D emissiveMap;
+
+// Directional shadow map (set 0, binding 1): a depth image sampled as a
+// plain texture (manual PCF below, not a comparison sampler, so the filter
+// radius is ours to control). Clamp-to-border with a white border means
+// fragments outside the shadow camera read depth 1.0 = lit. Always bound,
+// even with no shadow-casting light; lightCount.y then stays -1.
+layout(set = 0, binding = 1) uniform sampler2D shadowMap;
 
 layout(location = 0) out vec4 outColor;
 
@@ -81,6 +104,62 @@ mat3 tangentFrame(vec3 normal, vec3 position, vec2 uv) {
     return mat3(tangent * invMax, bitangent * invMax, normal);
 }
 
+// The analytic sky gradient, identical to sky.frag (background) so surfaces
+// are lit by the same sky the camera sees. Keep the two in sync.
+vec3 skyColor(vec3 direction) {
+    float y = clamp(direction.y, -1.0, 1.0);
+    vec3 color = y >= 0.0
+        ? mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, pow(y, 0.6))
+        : mix(frame.skyHorizon.rgb, frame.skyGround.rgb, pow(-y, 0.5));
+    return color * frame.skyZenith.w; // sky intensity
+}
+
+// Sky ambient irradiance from the L0+L1 spherical harmonics the CPU
+// projected from the same gradient (renderMath::computeSkySh /
+// evaluateSkyIrradiance; keep the constants in sync). Returns E(n), the
+// cosine-weighted integral of sky radiance around the normal, scaled by
+// ambientIntensity (skyIntensity is already baked into the coefficients).
+// Lambert diffuse is albedo / pi * E, so the caller divides by pi once.
+vec3 skyIrradiance(vec3 normal) {
+    vec3 irradiance = 0.88622693 * frame.skySh[0].rgb
+        + 1.02332671 * (frame.skySh[1].rgb * normal.y
+                      + frame.skySh[2].rgb * normal.z
+                      + frame.skySh[3].rgb * normal.x);
+    return max(irradiance, vec3(0.0)) * frame.skyHorizon.w; // ambient intensity
+}
+
+// Directional shadow factor in [0, 1]: 1 = fully lit. Manual 3x3 PCF:
+// sample the depth map at nine points spread by the filter radius and
+// average the comparisons, which softens the edge over ~2*radius texels.
+// Biases fight shadow acne (a surface shadowing itself through depth
+// quantisation): the sample point is first pushed along the surface normal
+// (normal bias, metres), then the stored depth must beat the fragment
+// depth by the depth bias, scaled up at grazing light angles where acne
+// is worst. Outside the shadow camera the fragment is lit.
+float shadowFactor(vec3 worldPosition, vec3 normal, float ndl) {
+    vec3 offsetPosition = worldPosition + normal * frame.shadowParams.y;
+    vec4 clip = frame.shadowViewProjection * vec4(offsetPosition, 1.0);
+    vec3 ndc = clip.xyz / clip.w;
+    // Negative viewport height in the shadow pass (like the mesh
+    // pass): NDC +Y is texture row 0, so v flips
+    // (renderMath::clipToShadowUv).
+    vec2 uv = vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))
+            || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    float bias = frame.shadowParams.x * (2.0 - clamp(ndl, 0.0, 1.0));
+    float radius = frame.shadowParams.z * frame.shadowParams.w; // texels -> uv
+    float lit = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            float storedDepth = texture(shadowMap, uv + vec2(x, y) * radius).r;
+            lit += storedDepth < ndc.z - bias ? 0.0 : 1.0;
+        }
+    }
+    return lit / 9.0;
+}
+
 void main() {
     vec2 uv = inUv * push.uvParams.xy;
     vec4 base = push.albedo * inColor * texture(baseColorMap, uv);
@@ -100,7 +179,28 @@ void main() {
     float ao = mix(1.0, texture(aoMap, uv).r, push.uvParams.w);
     vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
 
-    vec3 result = frame.ambient.rgb * base.rgb * ao;
+    // Ambient: the flat ambientLight term (kept for compatibility) plus
+    // sky-derived image-based ambient. ambientIntensity scales only the
+    // sky term; skyEnabled gates only the background, not this lighting,
+    // so a scene can hide the sky and still be lit by it. Metals have no
+    // diffuse response, hence (1 - metallic) on the diffuse ambient.
+    vec3 result = frame.ambient.rgb * base.rgb * ao
+                + base.rgb / PI * skyIrradiance(n) * (1.0 - metallic) * ao;
+
+    // Environment specular: reflect the view ray into the analytic sky.
+    // Roughness blurs the gradient toward the horizon average (a poor
+    // man's prefiltered mip chain) and dims it; Fresnel decides how much
+    // is reflected. This is what makes the metal sphere read as metal
+    // even where no light's highlight lands.
+    {
+        vec3 reflection = reflect(-v, n);
+        vec3 envColor = mix(skyColor(reflection),
+                            frame.skyHorizon.rgb * frame.skyZenith.w,
+                            roughness * roughness * 0.85);
+        vec3 envFresnel = fresnelSchlick(max(dot(n, v), 0.0), f0);
+        result += envColor * envFresnel * (1.0 - roughness * 0.6)
+                * frame.skyHorizon.w * ao; // ambient intensity
+    }
 
     for (int i = 0; i < frame.lightCount.x; ++i) {
         vec4 positionType = frame.lightData[i * 4 + 0]; // xyz position, w type
@@ -128,6 +228,12 @@ void main() {
         }
 
         vec3 radiance = colorIntensity.rgb * colorIntensity.w * attenuation;
+        // Only the one directional light the renderer picked casts a
+        // shadow (lightCount.y); every other light is unshadowed.
+        if (i == frame.lightCount.y) {
+            radiance *= shadowFactor(inWorldPosition, n,
+                                     max(dot(n, l), 0.0));
+        }
         vec3 h = normalize(v + l);
         float ndl = max(dot(n, l), 0.0);
         float ndv = max(dot(n, v), 0.0);

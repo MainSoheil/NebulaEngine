@@ -10,19 +10,37 @@
 // in-class) as it was when Impl lived in
 // Renderer.cpp): there is exactly one renderer, and splitting declarations
 // from definitions would add a second file to keep in sync for no gain.
+//
+// Frame flow (M5), identical for the sandbox swapchain and the editor's
+// offscreen viewport because both go through recordScene():
+//   shadow pass (depth-only, first directional castShadow light)
+//   -> HDR scene pass (analytic sky, then meshes; RGBA16F target per
+//      frame slot, or an LDR target in the final format as fallback)
+//   -> tone-map pass (fullscreen triangle into the swapchain/viewport
+//      image; linear values, hardware sRGB-encodes on write)
+//   -> caller: present / screenshot / ImGui.
+// Descriptors: set 0 = per-frame (uniform + shadow map + HDR target),
+// set 1 = per-material six maps. No MSAA yet: the clean shape is a
+// multisampled HDR+depth pair resolving into the HDR target, deferred to
+// keep this milestone's sync surface small.
 
 #include "nebula/core/Log.hpp"
 #include "nebula/platform/Window.hpp"
 #include "nebula/renderer/FrameData.hpp"
 #include "nebula/renderer/Frustum.hpp"
+#include "nebula/renderer/RenderMath.hpp"
 #include "nebula/renderer/Renderer.hpp"
 #include "renderer/vulkan/Swapchain.hpp"
 #include "renderer/vulkan/VulkanContext.hpp"
 
 // SPIR-V compiled from assets/shaders by CMake and embedded as byte arrays,
 // so the executable never depends on finding shader files at runtime.
+#include "fullscreen.vert.spv.hpp"
 #include "mesh.frag.spv.hpp"
 #include "mesh.vert.spv.hpp"
+#include "shadow.vert.spv.hpp"
+#include "sky.frag.spv.hpp"
+#include "tonemap.frag.spv.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -49,18 +67,37 @@ namespace renderer_detail {
 // More would add input latency.
 constexpr std::size_t kFramesInFlight = 2;
 
-// Must match the uniform block in mesh.vert / mesh.frag exactly (std140 layout:
-// every member here is 16-byte aligned, so C++ and GLSL agree).
+// Must match the uniform block declared in every shader exactly (std140
+// layout: every member here is 16-byte aligned, so C++ and GLSL agree).
+// M5 added the shadow camera, sky colours + SH ambient, sun disc data and
+// post settings; the sky/tonemap/shadow passes read the same block through
+// the same descriptor set, so one uniform update feeds the whole frame.
 struct FrameUniform {
     glm::mat4 view{1.0f};
     glm::mat4 projection{1.0f};
+    glm::mat4 invViewProjection{1.0f};    // sky pass unprojects pixels with it
+    glm::mat4 shadowViewProjection{1.0f}; // world -> shadow clip space
     glm::vec4 cameraPosition{0.0f};
-    glm::vec4 ambient{0.0f};
-    glm::vec4 fog{0.0f};
+    glm::vec4 ambient{0.0f}; // rgb = flat ambient colour
+    glm::vec4 fog{0.0f};     // rgb = fog colour, w = density
+    // x = light count, y = shadow-casting light index (-1 = none),
+    // z = sky background enabled, w = tone mapping mode (ToneMapping).
     glm::ivec4 lightCount{0};
     std::array<glm::vec4, FrameData::kMaxLights * 4> lightData{};
+    glm::vec4 skyZenith{0.0f};  // rgb = zenith colour, w = sky intensity
+    glm::vec4 skyHorizon{0.0f}; // rgb = horizon colour, w = ambient intensity
+    glm::vec4 skyGround{0.0f};  // rgb = ground colour
+    // x = depth bias, y = normal bias (m), z = PCF radius (texels),
+    // w = 1 / shadow map size (texel size in uv).
+    glm::vec4 shadowParams{0.0f};
+    glm::vec4 sunDirection{0.0f}; // xyz = direction TO the sun, w = has sun
+    glm::vec4 sunColor{0.0f};     // rgb = sun colour, w = intensity
+    // L0+L1 spherical harmonics of the sky radiance (rgb per coefficient),
+    // projected on the CPU by renderMath::computeSkySh each frame.
+    std::array<glm::vec4, 4> skySh{};
+    glm::vec4 postParams{0.0f}; // x = exposure, y = HW sRGB-encodes output
 };
-static_assert(sizeof(FrameUniform) == 704);
+static_assert(sizeof(FrameUniform) == 1008);
 
 // Must match the push-constant block in the shaders. Exactly the guaranteed
 // 128 bytes; anything more must move into a uniform buffer.
@@ -79,6 +116,14 @@ struct GpuBuffer {
     vk::raii::Buffer buffer{nullptr};
     vk::raii::DeviceMemory memory{nullptr};
     vk::DeviceSize size = 0;
+};
+
+// An image plus its memory and a view of it: the trio every render target
+// in this file needs (HDR scene target, shadow map).
+struct GpuImage {
+    vk::raii::Image image{nullptr};
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::ImageView view{nullptr};
 };
 
 inline std::uint32_t findMemoryType(const vk::raii::PhysicalDevice& gpu, std::uint32_t typeBits,
@@ -169,6 +214,16 @@ struct Frame {
     vk::raii::Image depthImage{nullptr};
     vk::raii::DeviceMemory depthMemory{nullptr};
     vk::raii::ImageView depthView{nullptr};
+    // HDR scene target (M5), one per frame slot like the depth image: the
+    // scene renders here in linear HDR, then the tone-map pass samples it
+    // into the swapchain/viewport image. Recreated when the extent (or, in
+    // the LDR fallback, the format) changes; the slot's fence has already
+    // signalled by then, so no waitIdle is needed. hdrLayout tracks the
+    // layout between frames (shader-read after tone mapping).
+    GpuImage hdr;
+    vk::Extent2D hdrExtent{0, 0};
+    vk::Format hdrFormat = vk::Format::eUndefined;
+    vk::ImageLayout hdrLayout = vk::ImageLayout::eUndefined;
     // Two timestamps (frame start/end) for GPU frame time. Null when the
     // queue family cannot timestamp. One pool per frame slot, so reading
     // results never races the frame still using the other slot.
@@ -188,8 +243,11 @@ struct Renderer::Impl {
           vsync(config.vsync),
           context(targetWindow, config.validation, config.validationErrors) {
         depthFormat = chooseDepthFormat();
+        chooseHdrFormat();
+        chooseShadowFormat();
         createDescriptorLayout();
         createSampler();
+        createPostSamplers();
         createFallbackTextures();
         const auto& device = context.device();
         for (auto& frame : frames) {
@@ -234,7 +292,101 @@ struct Renderer::Impl {
                                        .pBufferInfo = &bufferInfo},
                 nullptr);
         }
+        // The shadow map exists from the start (default size) so descriptor
+        // binding 1 is always valid, even in frames where no light casts a
+        // shadow and the shader never samples it. It is recreated (with a
+        // waitIdle, resize-style) only when a light asks for another size.
+        if (shadowFormat != vk::Format::eUndefined) {
+            createShadowMap(2048);
+        } else {
+            bindShadowDescriptor(fallbackWhiteView());
+        }
         createPipelines(vk::Format::eB8G8R8A8Srgb); // rebuilt if the real format differs
+        log::info("Renderer: HDR {} (scene format {}), shadows {} (depth format {})",
+                  hdrEnabled ? "on" : "off (LDR fallback)",
+                  static_cast<int>(sceneFormat),
+                  shadowFormat != vk::Format::eUndefined ? "on" : "off",
+                  static_cast<int>(shadowFormat));
+    }
+
+    // HDR scene target format (M5). RGBA16F needs colour-attachment,
+    // sampled and blending support in optimal tiling (blending because the
+    // transparent pipeline blends into it). Without it the scene renders
+    // into a target in the swapchain format instead: tone mapping still
+    // runs, but on values already clipped to [0, 1] -- hdrEnabled=false in
+    // the stats says so honestly. Linear filtering is preferred for the
+    // tone-map sample but not required (nearest is exact at 1:1 anyway).
+    void chooseHdrFormat() {
+        const auto features = context.physicalDevice()
+                                  .getFormatProperties(vk::Format::eR16G16B16A16Sfloat)
+                                  .optimalTilingFeatures;
+        const auto needed = vk::FormatFeatureFlagBits::eColorAttachment |
+                            vk::FormatFeatureFlagBits::eSampledImage |
+                            vk::FormatFeatureFlagBits::eColorAttachmentBlend;
+        hdrEnabled = (features & needed) == needed;
+        hdrLinearFilter = (features & vk::FormatFeatureFlagBits::eSampledImageFilterLinear) !=
+                          vk::FormatFeatureFlags{};
+        if (!hdrEnabled) {
+            log::warn("Renderer: RGBA16F render target unsupported; falling back "
+                      "to an LDR scene target in the swapchain format");
+        }
+    }
+
+    // Shadow map format: a depth format that can also be sampled. D32 is
+    // the norm on desktop; D24S8/D16 cover older hardware. No candidate at
+    // all disables shadows (the descriptor then binds a white fallback so
+    // the shader's sampler stays valid; it is never sampled).
+    void chooseShadowFormat() {
+        for (const vk::Format candidate :
+             {vk::Format::eD32Sfloat, vk::Format::eD24UnormS8Uint, vk::Format::eD16Unorm}) {
+            const auto features =
+                context.physicalDevice().getFormatProperties(candidate).optimalTilingFeatures;
+            const auto needed = vk::FormatFeatureFlagBits::eDepthStencilAttachment |
+                                vk::FormatFeatureFlagBits::eSampledImage;
+            if ((features & needed) == needed) {
+                shadowFormat = candidate;
+                shadowLinearFilter =
+                    (features & vk::FormatFeatureFlagBits::eSampledImageFilterLinear) !=
+                    vk::FormatFeatureFlags{};
+                return;
+            }
+        }
+        shadowFormat = vk::Format::eUndefined;
+        log::warn("Renderer: no sampleable depth format; directional shadows disabled");
+    }
+
+    // Create an image + memory + view in one go (render targets only;
+    // textures have their own upload path).
+    GpuImage makeImage(vk::Format format, vk::Extent2D extent, vk::ImageUsageFlags usage,
+                       vk::ImageAspectFlags aspect) {
+        GpuImage result;
+        result.image = vk::raii::Image(
+            context.device(),
+            vk::ImageCreateInfo{.imageType = vk::ImageType::e2D,
+                                .format = format,
+                                .extent = {extent.width, extent.height, 1},
+                                .mipLevels = 1,
+                                .arrayLayers = 1,
+                                .samples = vk::SampleCountFlagBits::e1,
+                                .tiling = vk::ImageTiling::eOptimal,
+                                .usage = usage,
+                                .sharingMode = vk::SharingMode::eExclusive});
+        const auto requirements = result.image.getMemoryRequirements();
+        result.memory = vk::raii::DeviceMemory(
+            context.device(),
+            vk::MemoryAllocateInfo{
+                .allocationSize = requirements.size,
+                .memoryTypeIndex = findMemoryType(context.physicalDevice(),
+                                                  requirements.memoryTypeBits,
+                                                  vk::MemoryPropertyFlagBits::eDeviceLocal)});
+        result.image.bindMemory(*result.memory, 0);
+        result.view = vk::raii::ImageView(
+            context.device(),
+            vk::ImageViewCreateInfo{.image = *result.image,
+                                    .viewType = vk::ImageViewType::e2D,
+                                    .format = format,
+                                    .subresourceRange = {aspect, 0, 1, 0, 1}});
+        return result;
     }
 
     vk::Format chooseDepthFormat() const {
@@ -249,27 +401,53 @@ struct Renderer::Impl {
         throw std::runtime_error("GPU supports no depth attachment format");
     }
 
-    // Two descriptor sets: set 0 is per-frame (camera/lights uniform, one
-    // per frame in flight), set 1 is per-material (six texture maps, cached
-    // by the combination of texture ids). Splitting them means changing
-    // material never rebinds frame data and vice versa.
+    // Two descriptor sets: set 0 is per-frame (one per frame in flight),
+    // set 1 is per-material (six texture maps, cached by the combination
+    // of texture ids). Splitting them means changing material never
+    // rebinds frame data and vice versa. Set 0 carries everything the
+    // M5 passes share: binding 0 = frame uniform, binding 1 = shadow map
+    // (mesh fragment), binding 2 = HDR scene target (tone-map fragment).
+    // Every pass binds set 0; a binding a shader does not declare simply
+    // goes unread.
     void createDescriptorLayout() {
-        const vk::DescriptorSetLayoutBinding frameBinding{
-            .binding = 0,
-            .descriptorType = vk::DescriptorType::eUniformBuffer,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+        const std::array frameBindings{
+            vk::DescriptorSetLayoutBinding{
+                .binding = 0,
+                .descriptorType = vk::DescriptorType::eUniformBuffer,
+                .descriptorCount = 1,
+                .stageFlags =
+                    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+            },
+            vk::DescriptorSetLayoutBinding{
+                .binding = 1,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            },
+            vk::DescriptorSetLayoutBinding{
+                .binding = 2,
+                .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eFragment,
+            },
         };
         descriptorLayout = vk::raii::DescriptorSetLayout(
             context.device(),
-            vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1, .pBindings = &frameBinding});
-        const vk::DescriptorPoolSize framePoolSize{.type = vk::DescriptorType::eUniformBuffer,
-                                                   .descriptorCount = kFramesInFlight};
+            vk::DescriptorSetLayoutCreateInfo{
+                .bindingCount = static_cast<std::uint32_t>(frameBindings.size()),
+                .pBindings = frameBindings.data()});
+        const std::array framePoolSizes{
+            vk::DescriptorPoolSize{.type = vk::DescriptorType::eUniformBuffer,
+                                   .descriptorCount = kFramesInFlight},
+            vk::DescriptorPoolSize{.type = vk::DescriptorType::eCombinedImageSampler,
+                                   .descriptorCount = kFramesInFlight * 2},
+        };
         descriptorPool = vk::raii::DescriptorPool(
             context.device(),
-            vk::DescriptorPoolCreateInfo{.maxSets = kFramesInFlight,
-                                         .poolSizeCount = 1,
-                                         .pPoolSizes = &framePoolSize});
+            vk::DescriptorPoolCreateInfo{
+                .maxSets = kFramesInFlight,
+                .poolSizeCount = static_cast<std::uint32_t>(framePoolSizes.size()),
+                .pPoolSizes = framePoolSizes.data()});
 
         std::array<vk::DescriptorSetLayoutBinding, 6> materialBindings{};
         for (std::uint32_t i = 0; i < materialBindings.size(); ++i) {
@@ -330,6 +508,40 @@ struct Renderer::Impl {
                 .maxLod = vk::LodClampNone,
             });
         log::info("Renderer: texture sampler anisotropy {:.0f}x", std::max(anisotropy, 1.0f));
+    }
+
+    // Samplers for the M5 passes. Shadow: clamp-to-border with a white
+    // (depth 1.0) border, so fragments outside the shadow camera are lit;
+    // linear filtering smooths the manual PCF taps where the depth format
+    // supports it. HDR: clamp-to-edge like the editor viewport, since the
+    // tone-map pass samples exactly this image.
+    void createPostSamplers() {
+        const vk::Filter shadowFilter =
+            shadowLinearFilter ? vk::Filter::eLinear : vk::Filter::eNearest;
+        shadowSampler = vk::raii::Sampler(
+            context.device(),
+            vk::SamplerCreateInfo{
+                .magFilter = shadowFilter,
+                .minFilter = shadowFilter,
+                .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                .addressModeU = vk::SamplerAddressMode::eClampToBorder,
+                .addressModeV = vk::SamplerAddressMode::eClampToBorder,
+                .addressModeW = vk::SamplerAddressMode::eClampToBorder,
+                .maxLod = 0.0f,
+                .borderColor = vk::BorderColor::eFloatOpaqueWhite,
+            });
+        const vk::Filter hdrFilter = hdrLinearFilter ? vk::Filter::eLinear : vk::Filter::eNearest;
+        hdrSampler = vk::raii::Sampler(
+            context.device(),
+            vk::SamplerCreateInfo{
+                .magFilter = hdrFilter,
+                .minFilter = hdrFilter,
+                .mipmapMode = vk::SamplerMipmapMode::eNearest,
+                .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+                .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+                .maxLod = 0.0f,
+            });
     }
 
     // Neutral 1x1 textures bound wherever a material has no map, so the
@@ -442,25 +654,165 @@ struct Renderer::Impl {
                 .layout = *pipelineLayout});
     }
 
+    // Fullscreen-triangle pipeline (sky, tone mapping): no vertex input,
+    // no culling, no blending, depth test/write off. depthFormat is the
+    // depth attachment format of the rendering instance it draws in
+    // (eUndefined when there is none, as in the tone-map pass); dynamic
+    // rendering requires the pipeline to declare it even when unused.
+    vk::raii::Pipeline makeFullscreenPipeline(const std::uint32_t* fragmentCode,
+                                              std::size_t fragmentBytes,
+                                              vk::Format colorFormat,
+                                              vk::Format depthAttachmentFormat) {
+        const auto vertexModule = shaderModule(kFullscreenVertSpv, sizeof(kFullscreenVertSpv));
+        const auto fragmentModule = shaderModule(fragmentCode, fragmentBytes);
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
+                                              .module = *vertexModule,
+                                              .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                              .module = *fragmentModule,
+                                              .pName = "main"}};
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{};
+        const vk::PipelineInputAssemblyStateCreateInfo assembly{
+            .topology = vk::PrimitiveTopology::eTriangleList};
+        const vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1,
+                                                                .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo rasterizer{
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eNone,
+            .frontFace = vk::FrontFace::eCounterClockwise,
+            .lineWidth = 1.0f};
+        const vk::PipelineMultisampleStateCreateInfo multisample{};
+        const vk::PipelineDepthStencilStateCreateInfo depth{
+            .depthTestEnable = vk::False,
+            .depthWriteEnable = vk::False,
+            .depthCompareOp = vk::CompareOp::eLess};
+        const vk::PipelineColorBlendAttachmentState blendAttachment{
+            .blendEnable = vk::False,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+        const vk::PipelineColorBlendStateCreateInfo blending{
+            .attachmentCount = 1, .pAttachments = &blendAttachment};
+        const std::array dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<std::uint32_t>(dynamicStates.size()),
+            .pDynamicStates = dynamicStates.data()};
+        const vk::PipelineRenderingCreateInfo rendering{
+            .colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &colorFormat,
+            .depthAttachmentFormat = depthAttachmentFormat};
+        return vk::raii::Pipeline(
+            context.device(), nullptr,
+            vk::GraphicsPipelineCreateInfo{
+                .pNext = &rendering,
+                .stageCount = static_cast<std::uint32_t>(stages.size()),
+                .pStages = stages.data(),
+                .pVertexInputState = &vertexInput,
+                .pInputAssemblyState = &assembly,
+                .pViewportState = &viewportState,
+                .pRasterizationState = &rasterizer,
+                .pMultisampleState = &multisample,
+                .pDepthStencilState = &depth,
+                .pColorBlendState = &blending,
+                .pDynamicState = &dynamic,
+                .layout = *pipelineLayout});
+    }
+
+    // Depth-only shadow pipeline: vertex shader only, no colour
+    // attachments, back-face culling with the same negative-viewport
+    // winding convention as the mesh pass. Hardware depth bias stays off;
+    // bias lives in the sampling shader (depth + normal bias), where the
+    // light angle is known. Alpha-tested/transparent casters are excluded
+    // by the draw list, which is why no fragment shader is needed.
+    vk::raii::Pipeline makeShadowPipeline() {
+        const auto vertexModule = shaderModule(kShadowVertSpv, sizeof(kShadowVertSpv));
+        const vk::PipelineShaderStageCreateInfo stage{
+            .stage = vk::ShaderStageFlagBits::eVertex, .module = *vertexModule, .pName = "main"};
+        const vk::VertexInputBindingDescription binding{
+            .binding = 0, .stride = sizeof(Vertex), .inputRate = vk::VertexInputRate::eVertex};
+        const vk::VertexInputAttributeDescription attribute{
+            .location = 0,
+            .binding = 0,
+            .format = vk::Format::eR32G32B32Sfloat,
+            .offset = offsetof(Vertex, position)};
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{
+            .vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &binding,
+            .vertexAttributeDescriptionCount = 1,
+            .pVertexAttributeDescriptions = &attribute};
+        const vk::PipelineInputAssemblyStateCreateInfo assembly{
+            .topology = vk::PrimitiveTopology::eTriangleList};
+        const vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1,
+                                                                .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo rasterizer{
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eBack,
+            .frontFace = vk::FrontFace::eCounterClockwise,
+            .lineWidth = 1.0f};
+        const vk::PipelineMultisampleStateCreateInfo multisample{};
+        const vk::PipelineDepthStencilStateCreateInfo depth{
+            .depthTestEnable = vk::True,
+            .depthWriteEnable = vk::True,
+            .depthCompareOp = vk::CompareOp::eLess};
+        const vk::PipelineColorBlendStateCreateInfo blending{.attachmentCount = 0};
+        const std::array dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<std::uint32_t>(dynamicStates.size()),
+            .pDynamicStates = dynamicStates.data()};
+        const vk::PipelineRenderingCreateInfo rendering{.colorAttachmentCount = 0,
+                                                        .depthAttachmentFormat = shadowFormat};
+        return vk::raii::Pipeline(
+            context.device(), nullptr,
+            vk::GraphicsPipelineCreateInfo{
+                .pNext = &rendering,
+                .stageCount = 1,
+                .pStages = &stage,
+                .pVertexInputState = &vertexInput,
+                .pInputAssemblyState = &assembly,
+                .pViewportState = &viewportState,
+                .pRasterizationState = &rasterizer,
+                .pMultisampleState = &multisample,
+                .pDepthStencilState = &depth,
+                .pColorBlendState = &blending,
+                .pDynamicState = &dynamic,
+                .layout = *pipelineLayout});
+    }
+
+    // colorFormat is the FINAL target format (swapchain / editor viewport,
+    // normally sRGB). Mesh + sky pipelines render into the HDR scene
+    // target, so they take sceneFormat; the tone-map pipeline writes the
+    // final image, so it takes colorFormat. MSAA is deliberately not used
+    // yet (see the M5 notes): a multisampled HDR + depth pair with a
+    // resolve into the HDR target is the clean shape, but it doubles the
+    // per-frame targets and pipeline variants for a milestone that already
+    // adds three passes.
     void createPipelines(vk::Format colorFormat) {
         pipelineFormat = colorFormat;
-        opaquePipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eTriangleList,
+        sceneFormat = hdrEnabled ? vk::Format::eR16G16B16A16Sfloat : colorFormat;
+        opaquePipeline = makePipeline(sceneFormat, vk::PrimitiveTopology::eTriangleList,
                                       vk::PolygonMode::eFill, false, true,
                                       vk::CullModeFlagBits::eBack);
-        transparentPipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eTriangleList,
+        transparentPipeline = makePipeline(sceneFormat, vk::PrimitiveTopology::eTriangleList,
                                            vk::PolygonMode::eFill, true, false,
                                            vk::CullModeFlagBits::eNone);
         if (context.fillModeNonSolid()) {
-            wireframePipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eTriangleList,
+            wireframePipeline = makePipeline(sceneFormat, vk::PrimitiveTopology::eTriangleList,
                                              vk::PolygonMode::eLine, false, true,
                                              vk::CullModeFlagBits::eNone);
         } else {
             log::warn("GPU does not support wireframe polygon mode; wireframe view disabled");
             wireframePipeline = nullptr;
         }
-        linePipeline = makePipeline(colorFormat, vk::PrimitiveTopology::eLineList,
+        linePipeline = makePipeline(sceneFormat, vk::PrimitiveTopology::eLineList,
                                     vk::PolygonMode::eFill, true, false,
                                     vk::CullModeFlagBits::eNone);
+        skyPipeline = makeFullscreenPipeline(kSkyFragSpv, sizeof(kSkyFragSpv), sceneFormat,
+                                             depthFormat);
+        tonemapPipeline = makeFullscreenPipeline(kTonemapFragSpv, sizeof(kTonemapFragSpv),
+                                                 colorFormat, vk::Format::eUndefined);
+        shadowPipeline = shadowFormat != vk::Format::eUndefined
+                             ? makeShadowPipeline()
+                             : vk::raii::Pipeline{nullptr};
     }
 
     // Run a one-off command buffer to completion. Only for uploads and setup,
@@ -741,6 +1093,77 @@ struct Renderer::Impl {
         }
     }
 
+    // --- Shadow map + HDR target (M5) --------------------------------------
+    // One shadow map shared by both frames in flight: submissions on the
+    // single queue execute in order, and the layout barriers in
+    // recordShadowPass order each frame's shadow write after the previous
+    // frame's sampling, so sharing cannot race. (Per-frame copies would
+    // only double the memory.) Recreating it is a resize-style event: the
+    // caller waitIdles first, then descriptors for both frame slots are
+    // rewritten here.
+    vk::ImageView fallbackWhiteView() { return *gpuTexture(fallbackWhite).view; }
+
+    void bindShadowDescriptor(vk::ImageView view) {
+        for (auto& frame : frames) {
+            const vk::DescriptorImageInfo imageInfo{
+                .sampler = *shadowSampler,
+                .imageView = view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+            context.device().updateDescriptorSets(
+                vk::WriteDescriptorSet{.dstSet = *frame.descriptors,
+                                       .dstBinding = 1,
+                                       .descriptorCount = 1,
+                                       .descriptorType =
+                                           vk::DescriptorType::eCombinedImageSampler,
+                                       .pImageInfo = &imageInfo},
+                nullptr);
+        }
+    }
+
+    void createShadowMap(std::uint32_t size) {
+        shadowMap = GpuImage{}; // destroys the old image/view (caller synced)
+        shadowMap = makeImage(shadowFormat, {size, size},
+                              vk::ImageUsageFlagBits::eDepthStencilAttachment |
+                                  vk::ImageUsageFlagBits::eSampled,
+                              vk::ImageAspectFlagBits::eDepth);
+        shadowMapSizeCurrent = size;
+        shadowLayout = vk::ImageLayout::eUndefined; // transitioned on first use
+        bindShadowDescriptor(*shadowMap.view);
+        log::info("Renderer: shadow map {}x{} (format {})", size, size,
+                  static_cast<int>(shadowFormat));
+    }
+
+    // Make this frame slot's HDR target match the extent being rendered.
+    // Called from recordScene, after the slot's fence signalled, so
+    // destroying the old image cannot race the GPU; the other slot has its
+    // own target. Also (re)writes descriptor binding 2 for this slot.
+    void ensureHdrTarget(Frame& frame, vk::Extent2D extent) {
+        if (*frame.hdr.image && frame.hdrExtent == extent && frame.hdrFormat == sceneFormat)
+            return;
+        frame.hdr = GpuImage{};
+        frame.hdr = makeImage(sceneFormat, extent,
+                              vk::ImageUsageFlagBits::eColorAttachment |
+                                  vk::ImageUsageFlagBits::eSampled,
+                              vk::ImageAspectFlagBits::eColor);
+        frame.hdrExtent = extent;
+        frame.hdrFormat = sceneFormat;
+        frame.hdrLayout = vk::ImageLayout::eUndefined;
+        const vk::DescriptorImageInfo imageInfo{
+            .sampler = *hdrSampler,
+            .imageView = *frame.hdr.view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+        context.device().updateDescriptorSets(
+            vk::WriteDescriptorSet{.dstSet = *frame.descriptors,
+                                   .dstBinding = 2,
+                                   .descriptorCount = 1,
+                                   .descriptorType =
+                                       vk::DescriptorType::eCombinedImageSampler,
+                                   .pImageInfo = &imageInfo},
+            nullptr);
+        log::debug("Renderer: HDR target {}x{} (format {})", extent.width, extent.height,
+                   static_cast<int>(sceneFormat));
+    }
+
     void createDepthImages(vk::Extent2D extent) {
         for (auto& frame : frames) {
             frame.depthView = nullptr;
@@ -788,8 +1211,8 @@ struct Renderer::Impl {
         if (swapchain) {
             if (swapchain->format() != pipelineFormat) createPipelines(swapchain->format());
             createDepthImages(swapchain->extent());
-            // The offscreen viewport image must keep the swapchain format so
-            // the scene pipelines can render into both. If a recreated
+            // The offscreen viewport image must keep the swapchain format:
+            // the tone-map pipeline writes into both. If a recreated
             // swapchain changed format, drop the viewport colour image (the
             // extent is remembered); the editor layer recreates it and
             // refreshes its ImGui descriptor on the next frame. The depth
@@ -821,38 +1244,270 @@ struct Renderer::Impl {
 
     void waitIdle() { context.device().waitIdle(); }
 
+    // Which items cast shadows: opaque triangle meshes. Transparent items
+    // are excluded (no alpha-tested shadow support yet -- a glass cube
+    // casting a solid shadow would be worse than none), and so are unlit
+    // items and line lists, which is how editor helpers (grid, axes,
+    // selection marker) stay out of the shadow map. Opaque materials with
+    // an alpha map cast as solid; that is the documented alpha-test limit.
+    static bool castsShadow(const DrawItem& item) {
+        return item.mesh && !item.mesh->vertices.empty() &&
+               item.mesh->topology == Topology::TriangleList &&
+               !item.material.isTransparent() && !item.material.unlit;
+    }
+
+    // Decide this frame's shadow pass: the FIRST directional light with
+    // castShadow wins (one shadow map in M5). Point/spot castShadow and
+    // further directional casters are ignored, logged once each. The
+    // shadow camera auto-fits the world AABB of everything that can cast
+    // or receive (opaque + transparent triangle meshes, helpers excluded)
+    // unless the light's shadowExtent overrides the half-extent. Runs in
+    // writeUniform, i.e. after the frame fence signalled; a size change
+    // recreates the map with a waitIdle (resize-style, never per frame
+    // unless the size really keeps changing).
+    void planShadow(const FrameData& data, std::size_t lightCount) {
+        shadowPlan = {};
+        int shadowIndex = -1;
+        for (std::size_t i = 0; i < lightCount; ++i) {
+            const Light& light = data.lights[i];
+            if (!light.castShadow) continue;
+            if (light.type != LightType::Directional) {
+                if (!warnedPointSpotShadow) {
+                    warnedPointSpotShadow = true;
+                    log::warn("Renderer: point/spot shadow maps are not implemented "
+                              "yet (M5 is directional only); ignoring castShadow");
+                }
+                continue;
+            }
+            if (shadowIndex < 0) {
+                shadowIndex = static_cast<int>(i);
+            } else if (!warnedExtraShadowLight) {
+                warnedExtraShadowLight = true;
+                log::warn("Renderer: only the first directional light casts a "
+                          "shadow in M5; ignoring the rest");
+            }
+        }
+        if (shadowIndex < 0) return;
+        if (shadowFormat == vk::Format::eUndefined) return; // logged at startup
+        const Light& light = data.lights[static_cast<std::size_t>(shadowIndex)];
+
+        const std::uint32_t maxDimension =
+            context.physicalDevice().getProperties().limits.maxImageDimension2D;
+        const std::uint32_t size = std::clamp<std::uint32_t>(
+            static_cast<std::uint32_t>(std::max(light.shadowMapSize, 0)), 128u,
+            std::min(8192u, maxDimension));
+        if (size != shadowMapSizeCurrent) {
+            context.device().waitIdle(); // both frame slots sample the old map
+            createShadowMap(size);
+        }
+
+        glm::vec3 boundsMin{std::numeric_limits<float>::max()};
+        glm::vec3 boundsMax{-std::numeric_limits<float>::max()};
+        bool anyBounds = false;
+        for (const DrawItem& item : data.items) {
+            if (!item.mesh || item.mesh->vertices.empty() ||
+                item.mesh->topology != Topology::TriangleList || item.material.unlit) {
+                continue;
+            }
+            const Bounds bounds = item.mesh->bounds();
+            for (int corner = 0; corner < 8; ++corner) {
+                const glm::vec3 local{(corner & 1) ? bounds.max.x : bounds.min.x,
+                                      (corner & 2) ? bounds.max.y : bounds.min.y,
+                                      (corner & 4) ? bounds.max.z : bounds.min.z};
+                const glm::vec3 world = glm::vec3{item.model * glm::vec4{local, 1.0f}};
+                boundsMin = glm::min(boundsMin, world);
+                boundsMax = glm::max(boundsMax, world);
+            }
+            anyBounds = true;
+        }
+        if (!anyBounds) {
+            boundsMin = {-5.0f, -5.0f, -5.0f};
+            boundsMax = {5.0f, 5.0f, 5.0f};
+        }
+        // Small pad so casters on the bounds face do not sit exactly on the
+        // shadow camera's near plane (see RenderMath.hpp).
+        boundsMin -= glm::vec3{0.05f};
+        boundsMax += glm::vec3{0.05f};
+
+        const auto camera = renderMath::fitDirectionalShadowCamera(
+            light.direction, boundsMin, boundsMax, light.shadowExtent);
+        shadowPlan.active = true;
+        shadowPlan.lightIndex = shadowIndex;
+        shadowPlan.viewProjection = camera.viewProjection;
+        shadowPlan.size = size;
+    }
+
     void writeUniform(Frame& frame, const FrameData& data) {
+        const std::size_t count = std::min(data.lights.size(), FrameData::kMaxLights);
+        planShadow(data, count);
+
         FrameUniform uniform;
         uniform.view = data.view;
         uniform.projection = data.projection;
+        uniform.invViewProjection = glm::inverse(data.projection * data.view);
+        uniform.shadowViewProjection =
+            shadowPlan.active ? shadowPlan.viewProjection : glm::mat4{1.0f};
         uniform.cameraPosition = {data.cameraPosition, 1.0f};
         uniform.ambient = {data.ambientLight, 1.0f};
         uniform.fog = {data.fogColor, data.fogDensity};
-        const std::size_t count = std::min(data.lights.size(), FrameData::kMaxLights);
-        uniform.lightCount = {static_cast<int>(count), 0, 0, 0};
+        uniform.lightCount = {static_cast<int>(count),
+                              shadowPlan.active ? shadowPlan.lightIndex : -1,
+                              data.environment.skyEnabled ? 1 : 0,
+                              static_cast<int>(data.post.toneMapping)};
         for (std::size_t i = 0; i < count; ++i) {
             const Light& light = data.lights[i];
+            const float directionLength = glm::length(light.direction);
+            const glm::vec3 direction = directionLength > 1e-6f
+                                            ? light.direction / directionLength
+                                            : glm::vec3{0.0f, -1.0f, 0.0f};
             uniform.lightData[i * 4 + 0] = {light.position,
                                             static_cast<float>(static_cast<int>(light.type))};
-            uniform.lightData[i * 4 + 1] = {glm::normalize(light.direction), light.range};
+            uniform.lightData[i * 4 + 1] = {direction, light.range};
             uniform.lightData[i * 4 + 2] = {light.color, light.intensity};
             uniform.lightData[i * 4 + 3] = {std::cos(glm::radians(light.innerAngleDegrees)),
                                             std::cos(glm::radians(light.outerAngleDegrees)),
                                             0.0f, 0.0f};
+            // The sky's sun disc follows the first directional light.
+            if (light.type == LightType::Directional && uniform.sunDirection.w == 0.0f) {
+                uniform.sunDirection = {-direction, 1.0f};
+                uniform.sunColor = {light.color, light.intensity};
+            }
         }
+        const EnvironmentSettings& environment = data.environment;
+        uniform.skyZenith = {environment.zenithColor, environment.skyIntensity};
+        uniform.skyHorizon = {environment.horizonColor, environment.ambientIntensity};
+        uniform.skyGround = {environment.groundColor, 0.0f};
+        // Sky SH ambient, projected fresh each frame (512 samples of a
+        // smooth gradient; trivial next to a frame of GPU work, and always
+        // in sync with the authored colours). skyEnabled does not gate
+        // this: it hides the background, not the light (Environment.hpp).
+        const renderMath::SkySh sh = renderMath::computeSkySh(environment);
+        for (std::size_t i = 0; i < sh.coefficients.size(); ++i)
+            uniform.skySh[i] = {sh.coefficients[i], 0.0f};
+        if (shadowPlan.active) {
+            const Light& light = data.lights[static_cast<std::size_t>(shadowPlan.lightIndex)];
+            uniform.shadowParams = {light.shadowBias, light.shadowNormalBias,
+                                    std::max(light.shadowFilterRadius, 0.0f),
+                                    1.0f / static_cast<float>(shadowPlan.size)};
+        }
+        // The final image is normally sRGB-format, so the tone-map shader
+        // writes linear values and hardware encodes. Only a UNORM surface
+        // needs the shader-side gamma fallback.
+        const bool outputSrgb = pipelineFormat == vk::Format::eB8G8R8A8Srgb ||
+                                pipelineFormat == vk::Format::eR8G8B8A8Srgb;
+        uniform.postParams = {data.post.exposure, outputSrgb ? 1.0f : 0.0f, 0.0f, 0.0f};
         std::memcpy(frame.uniformMapped, &uniform, sizeof(uniform));
     }
 
-    // Record the scene pass into a colour image: a swapchain image in the
-    // sandbox path, the offscreen viewport image in the editor. The caller
-    // owns command-buffer begin/end, timestamps, and everything after the
-    // pass (present barrier, screenshot copy, ImGui). On return the colour
-    // image is in eColorAttachmentOptimal layout.
+    // Record the shadow pass (M5): casters into the depth-only shadow
+    // map, then barrier it to shader-read for the mesh pass. No shadow
+    // light this frame: just make sure the map is in shader-read layout
+    // (first use / after a recreate) so the bound descriptor stays valid.
+    // Layout flow: [undefined | shader-read] -> depth-attachment ->
+    // shader-read. The source stage covers both previous uses: fragment
+    // sampling in the mesh pass and the depth writes of the last shadow
+    // pass, so this frame's writes order after both.
+    void recordShadowPass(Frame& frame, const FrameData& data) {
+        using Stage = vk::PipelineStageFlagBits2;
+        using Access = vk::AccessFlagBits2;
+        const auto& commands = frame.commands;
+        stats.shadowDrawCalls = 0;
+        stats.shadowTriangles = 0;
+        stats.shadowMapSize = 0;
+        if (!shadowPlan.active) {
+            if (*shadowMap.image && shadowLayout != vk::ImageLayout::eShaderReadOnlyOptimal) {
+                transition(commands, *shadowMap.image, shadowLayout,
+                           vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eTopOfPipe,
+                           Access::eNone, Stage::eFragmentShader, Access::eShaderSampledRead,
+                           vk::ImageAspectFlagBits::eDepth);
+                shadowLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            }
+            return;
+        }
+        const bool firstUse = shadowLayout == vk::ImageLayout::eUndefined;
+        transition(commands, *shadowMap.image, shadowLayout,
+                   vk::ImageLayout::eDepthAttachmentOptimal,
+                   firstUse ? Stage::eTopOfPipe
+                            : Stage::eFragmentShader | Stage::eLateFragmentTests,
+                   firstUse ? Access::eNone
+                            : Access::eShaderSampledRead |
+                                  Access::eDepthStencilAttachmentWrite,
+                   Stage::eEarlyFragmentTests | Stage::eLateFragmentTests,
+                   Access::eDepthStencilAttachmentRead | Access::eDepthStencilAttachmentWrite,
+                   vk::ImageAspectFlagBits::eDepth);
+        const vk::RenderingAttachmentInfo depth{
+            .imageView = *shadowMap.view,
+            .imageLayout = vk::ImageLayout::eDepthAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eStore, // sampled by the mesh pass
+            .clearValue = vk::ClearValue{vk::ClearDepthStencilValue{1.0f, 0}},
+        };
+        const vk::Extent2D extent{shadowPlan.size, shadowPlan.size};
+        commands.beginRendering(vk::RenderingInfo{
+            .renderArea = {{0, 0}, extent},
+            .layerCount = 1,
+            .colorAttachmentCount = 0,
+            .pDepthAttachment = &depth,
+        });
+        // Negative height, like the mesh pass (RenderMath's clipToShadowUv
+        // and the sampling shader assume it).
+        commands.setViewport(0, vk::Viewport{.x = 0.0f,
+                                             .y = static_cast<float>(extent.height),
+                                             .width = static_cast<float>(extent.width),
+                                             .height = -static_cast<float>(extent.height),
+                                             .minDepth = 0.0f,
+                                             .maxDepth = 1.0f});
+        commands.setScissor(0, vk::Rect2D{{0, 0}, extent});
+        commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0,
+                                    *frame.descriptors, nullptr);
+        commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *shadowPipeline);
+        for (const DrawItem& item : data.items) {
+            if (!castsShadow(item)) continue;
+            const GpuMesh& gpu = gpuMesh(item.mesh); // uploaded in prepareUploads
+            const PushConstants push{.model = item.model};
+            commands.pushConstants<PushConstants>(
+                *pipelineLayout,
+                vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, push);
+            commands.bindVertexBuffers(0, *gpu.vertices.buffer, vk::DeviceSize{0});
+            if (gpu.indexCount > 0) {
+                commands.bindIndexBuffer(*gpu.indices.buffer, 0, vk::IndexType::eUint32);
+                commands.drawIndexed(gpu.indexCount, 1, 0, 0, 0);
+            } else {
+                commands.draw(gpu.vertexCount, 1, 0, 0);
+            }
+            ++stats.shadowDrawCalls;
+            stats.shadowTriangles += static_cast<std::uint32_t>(item.mesh->triangleCount());
+        }
+        commands.endRendering();
+        transition(commands, *shadowMap.image, vk::ImageLayout::eDepthAttachmentOptimal,
+                   vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eLateFragmentTests,
+                   Access::eDepthStencilAttachmentWrite, Stage::eFragmentShader,
+                   Access::eShaderSampledRead, vk::ImageAspectFlagBits::eDepth);
+        shadowLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        stats.shadowMapSize = shadowPlan.size;
+    }
+
+    // Record one frame's rendering (M5 unified path, shared by sandbox and
+    // editor):
+    //   1. shadow pass into the depth-only shadow map (if a light casts),
+    //   2. scene pass into this slot's HDR target: sky background first
+    //      (depth off), then meshes with the existing pipelines retargeted
+    //      to the HDR format; clearColor shows when the sky is disabled,
+    //   3. tone-map pass: fullscreen triangle sampling the HDR target into
+    //      the final colour image (swapchain image in the sandbox, the
+    //      offscreen viewport image in the editor).
+    // The caller owns command-buffer begin/end, timestamps, and everything
+    // after (present barrier, screenshot copy, ImGui). On return the final
+    // colour image is in eColorAttachmentOptimal layout, exactly as the
+    // pre-M5 single-pass version left it.
     //
-    // colorInitialLayout/src stage/access describe where the image comes
-    // from: eUndefined for a freshly acquired swapchain image (source stage
-    // matches the acquire semaphore wait), eShaderReadOnlyOptimal for the
-    // viewport image ImGui sampled last frame, eUndefined on its first use.
+    // colorInitialLayout/src stage/access describe where the final image
+    // comes from: eUndefined for a freshly acquired swapchain image (source
+    // stage matches the acquire semaphore wait), eShaderReadOnlyOptimal
+    // for the viewport image ImGui sampled last frame, eUndefined on its
+    // first use. The barrier into the final image is recorded just before
+    // the tone-map pass; the shadow/HDR work before it does not touch the
+    // final image, so it may run before the acquire wait completes.
     void recordScene(Frame& frame, vk::Extent2D extent, vk::Image colorImage,
                      vk::ImageView colorView, vk::Image depthImage, vk::ImageView depthView,
                      vk::ImageLayout colorInitialLayout,
@@ -862,8 +1517,17 @@ struct Renderer::Impl {
         using Access = vk::AccessFlagBits2;
         const auto& commands = frame.commands;
 
-        transition(commands, colorImage, colorInitialLayout,
-                   vk::ImageLayout::eColorAttachmentOptimal, colorSrcStage, colorSrcAccess,
+        stats = {};
+        stats.hdrEnabled = hdrEnabled;
+        ensureHdrTarget(frame, extent);
+        recordShadowPass(frame, data);
+
+        // --- HDR scene pass -------------------------------------------------
+        const bool hdrFirstUse = frame.hdrLayout == vk::ImageLayout::eUndefined;
+        transition(commands, *frame.hdr.image, frame.hdrLayout,
+                   vk::ImageLayout::eColorAttachmentOptimal,
+                   hdrFirstUse ? Stage::eTopOfPipe : Stage::eFragmentShader,
+                   hdrFirstUse ? Access::eNone : Access::eShaderSampledRead,
                    Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite);
         // Depth contents are always discarded (cleared), so eUndefined is
         // honest whatever layout the previous frame left it in.
@@ -876,13 +1540,15 @@ struct Renderer::Impl {
                    vk::ImageAspectFlagBits::eDepth);
 
         const auto& c = data.clearColor;
-        const vk::RenderingAttachmentInfo color{
-            .imageView = colorView,
+        const vk::RenderingAttachmentInfo hdrColor{
+            .imageView = *frame.hdr.view,
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .loadOp = vk::AttachmentLoadOp::eClear,
             .storeOp = vk::AttachmentStoreOp::eStore,
+            // Background when the sky is disabled; the sky pass covers
+            // every pixel when it is enabled. Alpha forced to 1.
             .clearValue = vk::ClearValue{vk::ClearColorValue{
-                std::array<float, 4>{c.r, c.g, c.b, c.a}}},
+                std::array<float, 4>{c.r, c.g, c.b, 1.0f}}},
         };
         const vk::RenderingAttachmentInfo depth{
             .imageView = depthView,
@@ -895,7 +1561,7 @@ struct Renderer::Impl {
             .renderArea = {{0, 0}, extent},
             .layerCount = 1,
             .colorAttachmentCount = 1,
-            .pColorAttachments = &color,
+            .pColorAttachments = &hdrColor,
             .pDepthAttachment = &depth,
         });
 
@@ -912,13 +1578,74 @@ struct Renderer::Impl {
         commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0,
                                     *frame.descriptors, nullptr);
 
+        // Sky first with depth test/write off; meshes paint over it. The
+        // fullscreen triangle assumes a positive-height viewport (uv 0,0 =
+        // top-left, see fullscreen.vert), so flip the viewport for the sky
+        // draw and flip it back for the meshes.
+        if (data.environment.skyEnabled) {
+            commands.setViewport(0, vk::Viewport{.x = 0.0f,
+                                                 .y = 0.0f,
+                                                 .width = static_cast<float>(extent.width),
+                                                 .height = static_cast<float>(extent.height),
+                                                 .minDepth = 0.0f,
+                                                 .maxDepth = 1.0f});
+            commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *skyPipeline);
+            commands.draw(3, 1, 0, 0);
+            commands.setViewport(0, vk::Viewport{.x = 0.0f,
+                                                 .y = static_cast<float>(extent.height),
+                                                 .width = static_cast<float>(extent.width),
+                                                 .height = -static_cast<float>(extent.height),
+                                                 .minDepth = 0.0f,
+                                                 .maxDepth = 1.0f});
+        }
         drawItems(commands, data, extent);
+        commands.endRendering();
+
+        transition(commands, *frame.hdr.image, vk::ImageLayout::eColorAttachmentOptimal,
+                   vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eColorAttachmentOutput,
+                   Access::eColorAttachmentWrite, Stage::eFragmentShader,
+                   Access::eShaderSampledRead);
+        frame.hdrLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+
+        // --- Tone-map pass into the final image -----------------------------
+        transition(commands, colorImage, colorInitialLayout,
+                   vk::ImageLayout::eColorAttachmentOptimal, colorSrcStage, colorSrcAccess,
+                   Stage::eColorAttachmentOutput, Access::eColorAttachmentWrite);
+        const vk::RenderingAttachmentInfo finalColor{
+            .imageView = colorView,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .clearValue = vk::ClearValue{vk::ClearColorValue{
+                std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f}}},
+        };
+        commands.beginRendering(vk::RenderingInfo{
+            .renderArea = {{0, 0}, extent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &finalColor,
+        });
+        // Positive height: the fullscreen triangle's uv (0,0) is the
+        // framebuffer's top-left, matching how the HDR image's rows lie
+        // (the mesh pass's negative viewport put world-up on row 0).
+        commands.setViewport(0, vk::Viewport{.x = 0.0f,
+                                             .y = 0.0f,
+                                             .width = static_cast<float>(extent.width),
+                                             .height = static_cast<float>(extent.height),
+                                             .minDepth = 0.0f,
+                                             .maxDepth = 1.0f});
+        commands.setScissor(0, vk::Rect2D{{0, 0}, extent});
+        commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 0,
+                                    *frame.descriptors, nullptr);
+        commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *tonemapPipeline);
+        commands.draw(3, 1, 0, 0);
         commands.endRendering();
     }
 
     void drawItems(const vk::raii::CommandBuffer& commands, const FrameData& data,
                    vk::Extent2D extent) {
-        stats = {};
+        // stats was reset by recordScene; the shadow fields are already
+        // filled by recordShadowPass and must survive this.
         stats.activeLights = static_cast<std::uint32_t>(
             std::min(data.lights.size(), FrameData::kMaxLights));
         stats.loadedMeshes = meshCache.size();
@@ -1083,7 +1810,8 @@ struct Renderer::Impl {
     // between slots: the layout barrier at the start of each scene pass
     // (source stage = fragment shader, where ImGui sampled it) orders the
     // write after the previous frame's sampling on the same queue.
-    // Format matches the swapchain so the scene pipelines render into both.
+    // Format matches the swapchain: the tone-map pipeline writes the
+    // final image into both (the HDR scene pass is format-independent).
 
     [[nodiscard]] Extent viewportExtent() const { return viewportSize; }
     [[nodiscard]] bool viewportIsReady() const { return viewportReady; }
@@ -1343,14 +2071,43 @@ struct Renderer::Impl {
     vk::raii::DescriptorPool descriptorPool{nullptr};
     vk::raii::DescriptorPool materialPool{nullptr};
     vk::raii::Sampler sampler{nullptr};
+    vk::raii::Sampler shadowSampler{nullptr}; // clamp-to-border, white border
+    vk::raii::Sampler hdrSampler{nullptr};    // clamp-to-edge, for tone mapping
     vk::raii::PipelineLayout pipelineLayout{nullptr};
     std::array<Frame, kFramesInFlight> frames;
     std::unique_ptr<Swapchain> swapchain;
+    // pipelineFormat = final target format (swapchain/viewport, normally
+    // sRGB); sceneFormat = HDR scene target format (RGBA16F, or the final
+    // format in the LDR fallback). Mesh/sky pipelines use sceneFormat,
+    // the tone-map pipeline uses pipelineFormat.
     vk::Format pipelineFormat = vk::Format::eUndefined;
+    vk::Format sceneFormat = vk::Format::eUndefined;
+    vk::Format shadowFormat = vk::Format::eUndefined; // undefined = no shadows
+    bool hdrEnabled = false;
+    bool hdrLinearFilter = false;
+    bool shadowLinearFilter = false;
     vk::raii::Pipeline opaquePipeline{nullptr};
     vk::raii::Pipeline transparentPipeline{nullptr};
     vk::raii::Pipeline wireframePipeline{nullptr};
     vk::raii::Pipeline linePipeline{nullptr};
+    vk::raii::Pipeline skyPipeline{nullptr};
+    vk::raii::Pipeline tonemapPipeline{nullptr};
+    vk::raii::Pipeline shadowPipeline{nullptr};
+    // The one directional shadow map (shared across frame slots; see
+    // createShadowMap) and this frame's plan for it, decided in
+    // writeUniform and consumed by recordShadowPass.
+    GpuImage shadowMap;
+    std::uint32_t shadowMapSizeCurrent = 0;
+    vk::ImageLayout shadowLayout = vk::ImageLayout::eUndefined;
+    struct ShadowPlan {
+        bool active = false;
+        int lightIndex = -1;
+        glm::mat4 viewProjection{1.0f};
+        std::uint32_t size = 0;
+    };
+    ShadowPlan shadowPlan;
+    bool warnedPointSpotShadow = false;
+    bool warnedExtraShadowLight = false;
     std::unordered_map<std::uint64_t, GpuMesh> meshCache;
     std::unordered_map<std::uint64_t, GpuTexture> textureCache;
     std::unordered_map<std::string, vk::raii::DescriptorSet> materialSets;

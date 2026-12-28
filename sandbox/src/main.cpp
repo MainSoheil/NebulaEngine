@@ -6,10 +6,12 @@
 #include "nebula/core/Experiment.hpp"
 #include "nebula/core/Log.hpp"
 #include "nebula/editor/Editor.hpp"
+#include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cmath>
@@ -28,23 +30,36 @@ Scene makeDemoScene() {
     scene.name = "Nebula Demo";
     scene.camera.transform.position = {0.0f, 2.7f, 7.6f};
     scene.camera.lookAt({0.0f, 0.8f, 0.0f});
-    scene.fogDensity = 0.012f;
+    // M5 demo: analytic sky + HDR tone mapping. Fog colour sits near the
+    // sky horizon so the ground plane melts into the sky instead of ending
+    // at a visible edge; density is gentle enough to keep shadows readable.
+    scene.environment.skyEnabled = true;
+    scene.environment.zenithColor = {0.02f, 0.07f, 0.30f};
+    scene.environment.horizonColor = {0.36f, 0.50f, 0.72f};
+    scene.environment.groundColor = {0.14f, 0.12f, 0.10f};
+    scene.environment.skyIntensity = 1.0f;
+    scene.environment.ambientIntensity = 0.42f;
+    scene.post.toneMapping = ToneMapping::ACES;
+    scene.post.exposure = 1.0f;
+    scene.fogColor = {0.36f, 0.47f, 0.66f};
+    scene.fogDensity = 0.007f;
+    scene.ambientLight = {0.03f, 0.035f, 0.045f}; // flat term under the sky ambient
 
     Entity& ground = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
     ground.name = "Ground";
     ground.transform.scale = {90.0f, 1.0f, 90.0f};
-    ground.material.albedo = {0.55f, 0.58f, 0.65f, 1.0f};
+    ground.material.albedo = {0.9f, 0.92f, 0.98f, 1.0f};
     ground.material.roughness = 0.95f;
     // M3 demo: procedural maps (no binary assets in the repo). The ground
     // tiles a checker + noise roughness + bump normals; uvScale repeats it.
     ground.material.baseColorMap = makeCheckerTexture(
-        "Ground Checker", 256, 2, {0.16f, 0.17f, 0.21f, 1.0f}, {0.23f, 0.25f, 0.30f, 1.0f},
+        "Ground Checker", 256, 2, {0.34f, 0.37f, 0.44f, 1.0f}, {0.50f, 0.52f, 0.58f, 1.0f},
         TextureColorSpace::Srgb);
     ground.material.roughnessMap =
         makeNoiseTexture("Ground Roughness", 256, 7, 0.55f, 1.0f, TextureColorSpace::Linear);
     ground.material.normalMap = makeBumpNormalTexture("Ground Bumps", 256, 8.0f, 0.6f);
-    ground.material.uvScale = {45.0f, 45.0f};
-    ground.material.normalScale = 0.7f;
+    ground.material.uvScale = {30.0f, 30.0f};
+    ground.material.normalScale = 0.35f;
 
     Entity& grid = scene.createPrimitive("Grid", {0.0f, 0.01f, 0.0f});
     grid.material.unlit = true;
@@ -85,6 +100,13 @@ Scene makeDemoScene() {
     Entity& cone = scene.createPrimitive("Cone", {2.4f, 0.5f, 0.0f});
     cone.material.albedo = {0.20f, 0.65f, 0.35f, 1.0f};
 
+    // Tall pillar: throws a long, unmistakable shadow across the ground.
+    Entity& pillar = scene.createPrimitive("Cylinder", {-3.6f, 1.1f, -1.8f});
+    pillar.name = "Shadow Pillar";
+    pillar.transform.scale = {0.7f, 2.2f, 0.7f};
+    pillar.material.albedo = {0.75f, 0.55f, 0.35f, 1.0f};
+    pillar.material.roughness = 0.7f;
+
     Entity& glass = scene.createPrimitive("Cube", {0.0f, 0.5f, 2.2f});
     glass.name = "Glass Cube";
     glass.material.albedo = {0.35f, 0.65f, 0.95f, 0.35f};
@@ -114,8 +136,19 @@ Scene makeDemoScene() {
     Light sun;
     sun.type = LightType::Directional;
     sun.color = {1.0f, 0.95f, 0.85f};
-    sun.intensity = 2.6f;
-    sun.direction = glm::normalize(glm::vec3{-0.45f, -1.0f, -0.35f});
+    sun.intensity = 3.2f; // HDR: ACES rolls the highlights off
+    // Light travels toward +x/+z (toward the camera's right), so shadows
+    // fall in front of the objects where the demo camera can see them.
+    sun.direction = glm::normalize(glm::vec3{0.45f, -1.0f, 0.30f});
+    // M5: the sun casts the demo's shadows. shadowExtent frames the demo
+    // area (auto-fit would include the whole 90 m ground plane and waste
+    // texels); the PCF radius softens edges over ~3 texels.
+    sun.castShadow = true;
+    sun.shadowMapSize = 2048;
+    sun.shadowExtent = 10.0f;
+    sun.shadowBias = 0.0005f;
+    sun.shadowNormalBias = 0.03f;
+    sun.shadowFilterRadius = 1.5f;
     scene.createLight("Sun", sun, {0.0f, 8.0f, 0.0f});
 
     Light lamp;
@@ -141,6 +174,13 @@ public:
     Scene scene = makeDemoScene();
     Editor editor;
     std::string screenshotAtStart;
+    // Post override (4 cycles tone mapping, Shift+Left/Right exposure, or
+    // --exposure/--tonemap). Applied over the scene's own post settings
+    // only once the user touches it, so a loaded scene file keeps its
+    // authored exposure until then.
+    bool postOverridden = false;
+    ToneMapping toneMapping = ToneMapping::ACES;
+    float exposure = 1.0f;
 
     SandboxExperiment() { editor.scene = &scene; }
 
@@ -193,6 +233,27 @@ public:
             else if (editor.isPaused()) (void)editor.resume();
         }
         if (input.wasPressed(Key::G)) editor.showGrid = !editor.showGrid;
+        if (input.wasPressed(Key::Num4)) {
+            toneMapping = toneMapping == ToneMapping::ACES      ? ToneMapping::Reinhard
+                          : toneMapping == ToneMapping::Reinhard ? ToneMapping::None
+                                                                 : ToneMapping::ACES;
+            postOverridden = true;
+            log::info("Tone mapping: {} (exposure {:.2f})",
+                      toneMapping == ToneMapping::ACES       ? "ACES"
+                      : toneMapping == ToneMapping::Reinhard ? "Reinhard"
+                                                             : "None",
+                      exposure);
+        }
+        if (input.isDown(Key::Shift) && input.wasPressed(Key::Left)) {
+            exposure = std::max(exposure / 1.25f, 0.05f);
+            postOverridden = true;
+            log::info("Exposure {:.2f}", exposure);
+        }
+        if (input.isDown(Key::Shift) && input.wasPressed(Key::Right)) {
+            exposure = std::min(exposure * 1.25f, 16.0f);
+            postOverridden = true;
+            log::info("Exposure {:.2f}", exposure);
+        }
         if (input.wasPressed(Key::F1)) editor.wireframe = !editor.wireframe;
         if (input.wasPressed(Key::F2) && app) app->requestScreenshot("nebula-screenshot.ppm");
         if (input.wasPressed(Key::H)) {
@@ -200,9 +261,11 @@ public:
             for (const std::string& line : editor.hierarchyLines()) log::info("  {}", line);
             const RenderStats stats = app ? app->renderStats() : RenderStats{};
             log::info("Stats: {} draws, {} triangles, {} culled, {} lights, {} GPU meshes, "
-                      "{} GPU textures ({} KiB)",
+                      "{} GPU textures ({} KiB), shadow {} draws/{} triangles/{}px, HDR {}",
                       stats.drawCalls, stats.triangles, stats.culledItems, stats.activeLights,
-                      stats.loadedMeshes, stats.loadedTextures, stats.textureBytes / 1024);
+                      stats.loadedMeshes, stats.loadedTextures, stats.textureBytes / 1024,
+                      stats.shadowDrawCalls, stats.shadowTriangles, stats.shadowMapSize,
+                      stats.hdrEnabled ? "on" : "off");
         }
 
         // --- selection and gizmos ----------------------------------------
@@ -219,8 +282,10 @@ public:
         if (input.isDown(Key::Control) && input.wasPressed(Key::D)) editor.duplicateSelected();
         if (input.wasPressed(Key::C)) editor.createPrimitive("Cube");
         if (input.wasPressed(Key::V)) editor.createPrimitive("Sphere");
-        if (input.wasPressed(Key::Left)) editor.nudgeSelected({-0.25f, 0.0f, 0.0f});
-        if (input.wasPressed(Key::Right)) editor.nudgeSelected({0.25f, 0.0f, 0.0f});
+        if (!input.isDown(Key::Shift) && input.wasPressed(Key::Left))
+            editor.nudgeSelected({-0.25f, 0.0f, 0.0f});
+        if (!input.isDown(Key::Shift) && input.wasPressed(Key::Right))
+            editor.nudgeSelected({0.25f, 0.0f, 0.0f});
 
         // Left mouse: click picks, drag manipulates the selection.
         if (input.mousePressed(MouseButton::Left)) {
@@ -273,6 +338,10 @@ public:
         const bool editing = editor.runtime == RuntimeState::Editing;
         editor.activeScene()->buildFrame(frame, aspect, editing, editor.selected);
         frame.wireframe = editor.wireframe;
+        if (postOverridden) {
+            frame.post.toneMapping = toneMapping;
+            frame.post.exposure = exposure;
+        }
         if (!editor.showGrid) {
             std::erase_if(frame.items, [](const DrawItem& item) {
                 return item.mesh && item.mesh->name == "Grid";
@@ -297,6 +366,9 @@ public:
         scene = makeDemoScene();
         editor.scene = &scene;
         editor.selected = selected;
+        postOverridden = false;
+        toneMapping = ToneMapping::ACES;
+        exposure = 1.0f;
         time_ = 0.0;
     }
 
@@ -327,10 +399,15 @@ int main(int argc, char** argv) {
         config.renderer.validationErrors = &validationErrors;
         std::string scenePath;
         std::string screenshotPath;
+        bool postOverridden = false;
+        ToneMapping toneMapping = ToneMapping::ACES;
+        float exposure = 1.0f;
 
         // --frames N      run N frames and exit (smoke test)
         // --screenshot P  save the first frame as a PPM image
         // --scene P       load a .nebula scene file instead of the demo
+        // --exposure X    override exposure (tone mapping input multiplier)
+        // --tonemap M     override tone mapping: aces | reinhard | none
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
@@ -342,12 +419,23 @@ int main(int argc, char** argv) {
                 screenshotPath = value;
             } else if (argument == "--scene") {
                 scenePath = value;
+            } else if (argument == "--exposure") {
+                ok = std::from_chars(value.data(), value.data() + value.size(), exposure).ec ==
+                     std::errc{};
+                postOverridden = ok;
+            } else if (argument == "--tonemap") {
+                if (value == "aces") toneMapping = ToneMapping::ACES;
+                else if (value == "reinhard") toneMapping = ToneMapping::Reinhard;
+                else if (value == "none") toneMapping = ToneMapping::None;
+                else ok = false;
+                postOverridden = ok;
             } else {
                 ok = false;
             }
             if (!ok) {
                 std::fputs("Usage: nebula_sandbox [--frames N] [--screenshot path.ppm] "
-                           "[--scene path.nebula]\n",
+                           "[--scene path.nebula] [--exposure X] "
+                           "[--tonemap aces|reinhard|none]\n",
                            stderr);
                 return 1;
             }
@@ -359,6 +447,9 @@ int main(int argc, char** argv) {
             SandboxExperiment experiment;
             experiment.app = &application;
             experiment.screenshotAtStart = screenshotPath;
+            experiment.postOverridden = postOverridden;
+            experiment.toneMapping = toneMapping;
+            experiment.exposure = exposure;
             if (!scenePath.empty()) {
                 experiment.scene = loadScene(scenePath);
                 experiment.editor.scene = &experiment.scene;
@@ -369,6 +460,7 @@ int main(int argc, char** argv) {
             log::info("Editor: Left click select, drag to move/rotate/scale (1/2/3), X/Y/Z axis, "
                       "F focus, C/V create cube/sphere, Ctrl+D duplicate, Delete removes, Ctrl+Z/Y undo/redo");
             log::info("View: Tab play/stop (snapshot), P pause/resume, G grid, F1 wireframe, F2 screenshot, H hierarchy+stats");
+            log::info("Post: 4 cycle tone mapping (ACES/Reinhard/None), Shift+Left/Right exposure");
             log::info("Simulation: Space pause, N step, Up/Down speed, R reset, Esc quit");
             application.run(experiment);
         } // everything is destroyed here

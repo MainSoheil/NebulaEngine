@@ -1,5 +1,9 @@
 nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/mesh.vert" kMeshVertSpv)
 nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/mesh.frag" kMeshFragSpv)
+nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/fullscreen.vert" kFullscreenVertSpv)
+nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/sky.frag" kSkyFragSpv)
+nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/tonemap.frag" kTonemapFragSpv)
+nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/shadow.vert" kShadowVertSpv)
 
 add_library(nebula_engine STATIC
     src/core/Application.cpp
