@@ -7,10 +7,12 @@ The owner is learning Vulkan: explain ownership and synchronization, prefer read
 `cmake --preset debug && cmake --build --preset debug && ctest --preset debug`
 Smoke test: `build/debug/bin/nebula_sandbox.exe --frames 300` must exit 0.
 Linux: `cmake --preset linux-debug` (same source, no machine paths in presets).
-Current version 0.3: scene/entities, primitives, PBR materials with six
+Current version 0.4: scene/entities, primitives, PBR materials with six
 texture maps (stb_image + procedural, ADR 0004), 3 light types, editor core
-with edit/play snapshot isolation, serialization, stats, screenshots.
-Next: ImGui panels (M4) — see docs/ROADMAP.md. Tutorial: docs/tutorial/.
+with edit/play snapshot isolation, Dear ImGui visual editor (vendored
+1.91.8 docking, ADR 0005, NEBULA_BUILD_EDITOR), serialization, stats with
+GPU timestamps, screenshots. Next: M5 shadows/environment/HDR — see
+docs/ROADMAP.md. Tutorial: docs/tutorial/ (14 parts).
 
 ## Rules
 - Vulkan only in `engine/src/renderer/vulkan`; SDL only in `engine/src/platform/sdl`.

@@ -26,11 +26,16 @@ the authored scene (deep copy incl. cloned meshes/textures), simulation
 mutates only the runtime copy, Stop restores the authored scene; editor
 mutations are refused while playing.
 
+**M4 – Visual editor (0.4).** Dear ImGui 1.91.8 docking (vendored, ADR
+0005) behind `NEBULA_BUILD_EDITOR`, dedicated `nebula_editor` executable:
+offscreen scene viewport sampled inside a dockable panel, hierarchy with
+drag-drop reparenting, inspector (transform/mesh/material maps/light),
+asset browser with import, console with timestamps/filters, profiler with
+GPU timestamp queries and graphs, visual translate/rotate/scale gizmos
+(local/world, snapping), snapshot undo/redo with transactions — all bound
+to the `nebula::Editor` logic layer, gizmo maths unit-tested.
+
 ## Next (dependency order)
-- **M4 – ImGui editor panels.** Dear ImGui (SDL3 + Vulkan backends, dynamic
-  rendering) as an opt-in CMake option: viewport, hierarchy, inspector,
-  asset browser, console, profiler graphs — all bound to the existing
-  `nebula::Editor` API (ADR 0002).
 - **M5 – Shadows & environment.** Directional shadow mapping, skybox/
   environment lighting, HDR render target + tone mapping.
 - **M6 – Model importing.** glTF/GLB loading into MeshData/Material/Scene.

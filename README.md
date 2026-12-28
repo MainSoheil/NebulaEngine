@@ -1,14 +1,15 @@
 # Nebula Engine
 
 A personal 3D graphics and physics simulation engine in C++20, built to learn
-Vulkan and to run experiments. **Current state: version 0.3** — a scene-based
+Vulkan and to run experiments. **Current state: version 0.4** — a scene-based
 renderer with procedural geometry, PBR materials with full texture maps
 (base colour, normal, roughness, metallic, AO, emissive; file loading via
 vendored stb_image plus procedural generators), directional/point/spot
-lighting, fog, transparency, frustum culling, an editor core with picking,
-gizmos and real edit/play scene isolation (keyboard/mouse front-end in the
-sandbox), text scene files, render statistics and screenshots, on top of
-the milestone-1 Vulkan foundation.
+lighting, fog, transparency, frustum culling, a Dear ImGui visual editor
+(offscreen viewport, hierarchy, inspector, asset browser, console,
+profiler, visual gizmos, undo/redo) on top of a tested editor core with
+picking and real edit/play scene isolation, text scene files, render
+statistics with GPU timestamp timing, and screenshots.
 
 Stack: C++20, SDL3, Vulkan 1.3 (Vulkan-Hpp RAII, dynamic rendering), GLM,
 CMake, GLSL compiled to SPIR-V at build time. Windows/MinGW is the primary
@@ -21,13 +22,28 @@ powershell -ExecutionPolicy Bypass -File tools\check-env.ps1   # verify the setu
 cmake --preset debug
 cmake --build --preset debug --parallel
 ctest --preset debug
-.\build\debug\bin\nebula_sandbox.exe
+.\build\debug\bin\nebula_editor.exe    # visual editor (M4)
+.\build\debug\bin\nebula_sandbox.exe   # keyboard/mouse demo front-end
 ```
+
+The editor is optional: `-DNEBULA_BUILD_EDITOR=OFF` builds engine, sandbox,
+examples and tests without Dear ImGui.
 
 Linux: `cmake --preset linux-debug && cmake --build --preset linux-debug`
 (SDL3, Vulkan headers, GLM and glslc from your distro or `CMAKE_PREFIX_PATH`).
 
 Prerequisites and troubleshooting: [docs/tutorial/02-setup.md](docs/tutorial/02-setup.md).
+
+## Editor
+
+`nebula_editor` opens `examples/demo.nebula` by default (`--scene` to choose
+another). Dockable panels: viewport (click select, drag gizmo handles,
+`1/2/3` translate/rotate/scale, Right Mouse look, `WASD`+`Q/E` move, `F`
+focus), hierarchy (drag to reparent), inspector (transform/mesh/material/
+light), asset browser, console, profiler. Toolbar: save/load, Play/Pause/
+Step/Stop with snapshot isolation, local/world gizmo axes, snapping,
+grid/wireframe, undo/redo (`Ctrl+Z`/`Ctrl+Y`). Details:
+[docs/tutorial/14-visual-editor.md](docs/tutorial/14-visual-editor.md).
 
 ## Sandbox controls
 
@@ -48,12 +64,14 @@ CLI: `--frames N` smoke run (exit 0 = no validation errors),
 ```
 engine/include/nebula/   public API (no SDL or Vulkan headers)
 engine/src/              core, platform/sdl, renderer/vulkan, scene, editor
-sandbox/                 demo scene + editor front-end
+sandbox/                 demo scene + keyboard/mouse editor front-end
+editor/                  Dear ImGui visual editor (nebula_editor)
 examples/minimal/        copy-me starter project
 assets/shaders/          GLSL sources
 tests/                   GPU-free unit tests
-docs/tutorial/           13-part tutorial & developer guide
+docs/tutorial/           14-part tutorial & developer guide
 third_party/stb/         vendored stb_image (public domain)
+third_party/imgui/       vendored Dear ImGui 1.91.8 docking (MIT)
 ```
 
 ## Documentation

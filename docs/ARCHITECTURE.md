@@ -1,8 +1,9 @@
-# Architecture (as of version 0.3)
+# Architecture (as of version 0.4)
 
 ## Modules and dependencies
 
 ```
+editor (nebula_editor, ImGui panels) ──> EditorUi ──> renderer (offscreen viewport)
 sandbox ──> core (Application, Experiment, FixedTimestep, Log)
               ├──> platform (Window, Input)           SDL3 lives here
               ├──> scene (Scene, Entity, Camera, Transform, serializer)
@@ -19,6 +20,12 @@ scene ──buildFrame()──> FrameData ──> renderer        plain data, no
   pure logic and unit-tested without a GPU.
 - Physics does not exist yet; it will plug into `fixedUpdate` and stay
   renderer-free.
+- The visual editor (`editor/`, M4) is a separate executable behind
+  `NEBULA_BUILD_EDITOR`. Panels include `<imgui.h>` and call
+  `nebula::Editor`; the SDL3/Vulkan ImGui backends and the offscreen
+  viewport target live behind `nebula/editor/EditorUi.hpp` (pimpl, no
+  ImGui/SDL/Vulkan types in the header). Dear ImGui 1.91.8 docking is
+  vendored under `third_party/imgui/` (ADR 0005).
 
 ## Application lifecycle
 
@@ -60,6 +67,9 @@ Physics will plug into step 3 and must not include renderer headers.
 | Sampler | trilinear, Repeat, ≤8× anisotropy (queried) | one shared by all textures |
 | Pipelines (opaque/transparent/wireframe/line) | fixed GPU state + shaders | rebuilt if swapchain format changes |
 | GPU mesh cache | vertex/index buffers per MeshData id+version | renderer, until shutdown |
+| Offscreen viewport image/view/depth | scene render target sampled by ImGui | renderer, rebuilt on panel resize |
+| Viewport descriptor set | ImGui texture registration for the viewport | EditorUi, recreated with the target |
+| Timestamp query pool | GPU frame timing (2 queries) | one per frame in flight |
 
 All are `vk::raii` objects. **Member order is destruction order**, so do not reorder
 members without thinking about it.
@@ -100,6 +110,20 @@ The CPU and GPU run at the same time, so order must be stated explicitly.
 - The fence is reset only after a successful acquire, so an early return cannot deadlock.
 - `waitIdle` is used only on swapchain recreation and shutdown.
 
+## Editor frame (M4)
+
+`EditorUi::render()` records one command buffer: scene pass into the
+offscreen viewport image (swapchain format, so pipelines are reused),
+barrier to shader-read, then the ImGui pass into the acquired swapchain
+image with dynamic rendering. Same fence/semaphore pattern as `drawFrame`;
+`waitIdle` only when the viewport target is recreated on panel resize.
+GPU frame time is measured with timestamp queries around the recorded work
+and reported unavailable when the queue family cannot timestamp.
+
+Undo/redo is snapshot-based in `nebula::Editor` (scene copy + selection,
+transactions coalesce drags, cap 100). Gizmo maths is pure functions in
+`nebula/editor/Gizmo.hpp`; the viewport draws handles and feeds deltas.
+
 ## Resizing
 
 The swapchain is rebuilt when the window's pixel size changes or Vulkan reports it as
@@ -127,3 +151,5 @@ In effect now:
   and textures, fresh ids); simulation mutates `activeScene()` only, editor
   mutations are refused while playing/paused, `stop()` discards the copy.
 - Editor logic (`nebula::Editor`) is UI-free; front-ends bind to it (ADR 0002).
+- ImGui types are confined to `editor/` and `engine/src/editor/ImGuiLayer.cpp`;
+  panels never touch Vulkan resources and mutate only through `Editor`.
