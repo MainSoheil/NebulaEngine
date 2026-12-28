@@ -1,4 +1,7 @@
 # Example Nebula scene file. Run: nebula_sandbox --scene examples/demo.nebula
+# M7: physics components on the ground/objects -- press Play in the editor
+# (or Tab / --play in the sandbox) and they fall, bounce and settle; Stop
+# restores this authored layout exactly.
 # M5: analytic sky + sky ambient, ACES tone mapping, and a shadow-casting
 # sun (shadowExtent frames the demo area instead of the whole ground plane).
 nebula-scene 1
@@ -9,13 +12,14 @@ fog 0.36 0.47 0.66 0.007
 environment sky 1 zenith 0.02 0.07 0.30 horizon 0.36 0.50 0.72 ground 0.14 0.12 0.1 skyIntensity 1 ambientIntensity 0.42
 post toneMapping aces exposure 1
 camera position 0 2.7 7.6 yaw 0 pitch -12 fov 60 near 0.1 far 500
-entity "Ground" mesh Plane scale 90 1 90 albedo 0.42 0.45 0.52 1 roughness 0.95
+entity "Ground" mesh Plane scale 90 1 90 albedo 0.42 0.45 0.52 1 roughness 0.95 physics static plane friction 0.8 restitution 0.2
 entity "Grid" mesh Grid position 0 0.01 0 unlit 1 editorOnly 1
-entity "Cube" mesh Cube position -1.6 0.5 0 rotation 0 25 0 albedo 0.75 0.25 0.18 1 roughness 0.45
-entity "Sphere" mesh Sphere position 0 0.5 0 albedo 0.85 0.87 0.9 1 roughness 0.18 metallic 1
-entity "Cone" mesh Cone position 1.6 0.5 0 albedo 0.2 0.65 0.35 1
+entity "Cube" mesh Cube position -1.6 0.5 0 rotation 0 25 0 albedo 0.75 0.25 0.18 1 roughness 0.45 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.1
+entity "Sphere" mesh Sphere position 0 2.6 0 albedo 0.85 0.87 0.9 1 roughness 0.18 metallic 1 physics dynamic sphere radius 0.5 friction 0.6 restitution 0.55
+entity "Cone" mesh Cone position 1.6 0.5 0 albedo 0.2 0.65 0.35 1 physics dynamic sphere radius 0.45 friction 0.7 restitution 0.2
 entity "Child Sphere" parent "Cube" mesh Sphere position 0 1.1 0 scale 0.45 0.45 0.45 albedo 0.95 0.75 0.2 1 metallic 0.9 roughness 0.25
 entity "Sun" light directional color 1 0.95 0.85 intensity 3.2 direction 0.45 -1 0.3 castShadow 1 shadowMapSize 2048 shadowExtent 10 shadowBias 0.0005 shadowNormalBias 0.03 shadowFilterRadius 1.5
 entity "Lamp" light point color 1 0.55 0.25 intensity 18 range 14 position 3.5 2.2 0
 entity "Textured Cube" mesh Cube position -3.2 0.5 2.2 rotation 0 20 0 albedo 1 1 1 1 roughness 0.9 baseColorMap "procedural:checker:256:4:0.85,0.3,0.2,1:0.95,0.85,0.7,1" normalMap "procedural:bump-normal:256:4:1.2" roughnessMap "procedural:checker:256:4:0.25,0.25,0.25,1:0.95,0.95,0.95,1" aoMap "procedural:radial:256:1,1,1,1:0.35,0.35,0.35,1"
 entity "Glow Cube" mesh Cube position 3.2 0.35 2.2 scale 0.7 0.7 0.7 albedo 0.05 0.05 0.05 1 emissive 1 0.45 0.1 2.5 emissiveMap "procedural:radial:256:1,0.9,0.6,1:0.05,0.01,0,1"
+entity "Dropped Ball" mesh Sphere position 0.9 4.2 0.8 scale 0.64 0.64 0.64 albedo 0.3 0.6 0.95 1 roughness 0.35 physics dynamic sphere radius 0.5 mass 0.5 friction 0.6 restitution 0.5 velocity -0.6 0 0

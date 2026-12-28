@@ -452,6 +452,10 @@ private:
         for (int i = 0; i < steps; ++i) {
             const double dt = timestep_.stepSeconds();
             simTime_ += dt;
+            // M7: step the runtime physics world (built at Play from the
+            // snapshot's physics components) and write transforms back
+            // into the snapshot. Authored scene is never touched.
+            editor_.stepPhysics(dt);
             for (const Entity& entity : active->entities()) {
                 if (!nameContains(entity.name, "Pivot")) continue;
                 Entity* pivot = active->find(entity.id);
@@ -1811,6 +1815,13 @@ private:
             mutate(material);
             editor_.setMaterial(id, material);
         };
+        auto applyPhysics = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity || !entity->physics) return;
+            physics::PhysicsComponent component = *entity->physics;
+            mutate(component);
+            editor_.setPhysics(id, component);
+        };
         auto applyLight = [&](auto&& mutate) {
             const Entity* entity = scene_.find(id);
             if (!entity || !entity->light) return;
@@ -2145,6 +2156,142 @@ private:
             }
         }
 
+        if (ImGui::CollapsingHeader("Physics", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (display->physics) {
+                const physics::PhysicsComponent& component = *display->physics;
+                const auto bodyTypeName = [](physics::BodyType type) {
+                    return type == physics::BodyType::Dynamic    ? "Dynamic"
+                           : type == physics::BodyType::Kinematic ? "Kinematic"
+                                                                   : "Static";
+                };
+                if (ImGui::BeginCombo("Body Type", bodyTypeName(component.type))) {
+                    for (const physics::BodyType type :
+                         {physics::BodyType::Dynamic, physics::BodyType::Kinematic,
+                          physics::BodyType::Static}) {
+                        if (ImGui::Selectable(bodyTypeName(type), component.type == type)) {
+                            instantEdit("Change Body Type", [&] {
+                                applyPhysics(
+                                    [&](physics::PhysicsComponent& c) { c.type = type; });
+                            });
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                const auto shapeName = [](physics::ShapeType shape) {
+                    return shape == physics::ShapeType::Sphere  ? "Sphere"
+                           : shape == physics::ShapeType::Box   ? "Box"
+                                                                 : "Plane";
+                };
+                if (ImGui::BeginCombo("Shape", shapeName(component.shape))) {
+                    for (const physics::ShapeType shape :
+                         {physics::ShapeType::Sphere, physics::ShapeType::Box,
+                          physics::ShapeType::Plane}) {
+                        if (ImGui::Selectable(shapeName(shape), component.shape == shape)) {
+                            instantEdit("Change Physics Shape", [&] {
+                                applyPhysics(
+                                    [&](physics::PhysicsComponent& c) { c.shape = shape; });
+                            });
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                dragFloatField("Mass (kg)", static_cast<float>(component.mass), 0.05f,
+                               0.001f, 10000.0f, "Edit Mass", [&](float value) {
+                                   applyPhysics([&](physics::PhysicsComponent& c) {
+                                       c.mass = value;
+                                   });
+                               });
+                if (component.shape == physics::ShapeType::Sphere)
+                    dragFloatField("Radius (m)", static_cast<float>(component.radius),
+                                   0.01f, 0.001f, 100.0f, "Edit Radius",
+                                   [&](float value) {
+                                       applyPhysics([&](physics::PhysicsComponent& c) {
+                                           c.radius = value;
+                                       });
+                                   });
+                if (component.shape == physics::ShapeType::Box)
+                    dragVec3Field(
+                        "Half Extents (m)",
+                        glm::vec3{component.halfExtents}, 0.01f, "Edit Half Extents",
+                        [&](glm::vec3 value) {
+                            applyPhysics([&](physics::PhysicsComponent& c) {
+                                c.halfExtents = {value.x, value.y, value.z};
+                            });
+                        });
+                sliderField("Restitution", static_cast<float>(component.restitution),
+                            0.0f, 1.0f, "Edit Restitution", [&](float value) {
+                                applyPhysics([&](physics::PhysicsComponent& c) {
+                                    c.restitution = value;
+                                });
+                            });
+                sliderField("Friction", static_cast<float>(component.friction), 0.0f,
+                            2.0f, "Edit Friction", [&](float value) {
+                                applyPhysics([&](physics::PhysicsComponent& c) {
+                                    c.friction = value;
+                                });
+                            });
+                dragFloatField("Gravity Scale",
+                               static_cast<float>(component.gravityScale), 0.01f, -4.0f,
+                               4.0f, "Edit Gravity Scale", [&](float value) {
+                                   applyPhysics([&](physics::PhysicsComponent& c) {
+                                       c.gravityScale = value;
+                                   });
+                               });
+                dragVec3Field("Initial Velocity (m/s)",
+                              glm::vec3{component.initialVelocity}, 0.05f,
+                              "Edit Initial Velocity", [&](glm::vec3 value) {
+                                  applyPhysics([&](physics::PhysicsComponent& c) {
+                                      c.initialVelocity = {value.x, value.y, value.z};
+                                  });
+                              });
+                dragVec3Field("Initial Angular Velocity (rad/s)",
+                              glm::vec3{component.initialAngularVelocity}, 0.05f,
+                              "Edit Initial Angular Velocity", [&](glm::vec3 value) {
+                                  applyPhysics([&](physics::PhysicsComponent& c) {
+                                      c.initialAngularVelocity = {value.x, value.y,
+                                                                  value.z};
+                                  });
+                              });
+                bool collide = component.collide;
+                if (ImGui::Checkbox("Collide", &collide)) {
+                    instantEdit("Toggle Physics Collision", [&] {
+                        applyPhysics(
+                            [&](physics::PhysicsComponent& c) { c.collide = collide; });
+                    });
+                }
+                tooltip("Off makes the body gravity-only (orbit/particle demos).");
+                if (ImGui::SmallButton("Remove Physics")) {
+                    instantEdit("Remove Physics",
+                                [&] { editor_.setPhysics(id, std::nullopt); });
+                    setStatus(std::format("Removed physics from '{}'", display->name));
+                }
+            } else {
+                ImGui::TextDisabled("This entity has no physics body.");
+                if (ImGui::SmallButton("Add Dynamic Sphere")) {
+                    instantEdit("Add Physics", [&] {
+                        editor_.setPhysics(id, physics::PhysicsComponent{});
+                    });
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Add Dynamic Box")) {
+                    instantEdit("Add Physics", [&] {
+                        physics::PhysicsComponent component;
+                        component.shape = physics::ShapeType::Box;
+                        editor_.setPhysics(id, component);
+                    });
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Add Static Plane")) {
+                    instantEdit("Add Physics", [&] {
+                        physics::PhysicsComponent component;
+                        component.type = physics::BodyType::Static;
+                        component.shape = physics::ShapeType::Plane;
+                        editor_.setPhysics(id, component);
+                    });
+                }
+            }
+        }
+
         ImGui::EndDisabled();
         ImGui::End();
     }
@@ -2372,6 +2519,59 @@ private:
                         scene_.post.exposure = value;
                         editor_.noteMutation();
                     });
+
+        // Physics (M7): world settings for Play mode. Direct writes +
+        // noteMutation like the sections above, so undo covers them.
+        ImGui::Separator();
+        ImGui::TextUnformatted("Physics");
+        dragVec3Field("Gravity (m/s^2)", glm::vec3{scene_.physics.gravity}, 0.05f,
+                      "Edit Gravity", [&](glm::vec3 value) {
+                          scene_.physics.gravity = {value.x, value.y, value.z};
+                          editor_.noteMutation();
+                      });
+        bool nBody = scene_.physics.nBodyGravity;
+        if (ImGui::Checkbox("N-Body Gravity", &nBody)) {
+            instantEdit(nBody ? "Enable N-Body Gravity" : "Disable N-Body Gravity",
+                        [&] {
+                            scene_.physics.nBodyGravity = nBody;
+                            editor_.noteMutation();
+                        });
+        }
+        tooltip("Pairwise Newtonian gravity between bodies (orbits). "
+                "O(n^2); combine with zero uniform gravity for space scenes.");
+        dragFloatField("Gravitational Constant (G)",
+                       static_cast<float>(scene_.physics.gravitationalConstant), 0.01f,
+                       0.0f, 1000.0f, "Edit G", [&](float value) {
+                           scene_.physics.gravitationalConstant = value;
+                           editor_.noteMutation();
+                       });
+        dragFloatField("Softening^2 (m^2)",
+                       static_cast<float>(scene_.physics.softeningSquared), 0.0001f,
+                       0.0f, 1.0f, "Edit Softening", [&](float value) {
+                           scene_.physics.softeningSquared = value;
+                           editor_.noteMutation();
+                       });
+        tooltip("N-body softening: prevents singular forces on close passes, "
+                "at the cost of slightly wrong physics inside ~sqrt(softening).");
+        const bool leapfrog =
+            scene_.physics.integrator == physics::Integrator::LeapfrogKdk;
+        if (ImGui::BeginCombo("Integrator", leapfrog ? "Leapfrog (KDK)" : "Semi-implicit Euler")) {
+            if (ImGui::Selectable("Leapfrog (KDK)", leapfrog)) {
+                instantEdit("Change Integrator", [&] {
+                    scene_.physics.integrator = physics::Integrator::LeapfrogKdk;
+                    editor_.noteMutation();
+                });
+            }
+            if (ImGui::Selectable("Semi-implicit Euler", !leapfrog)) {
+                instantEdit("Change Integrator", [&] {
+                    scene_.physics.integrator = physics::Integrator::SemiImplicitEuler;
+                    editor_.noteMutation();
+                });
+            }
+            ImGui::EndCombo();
+        }
+        tooltip("Leapfrog conserves orbital energy far better; Euler is one "
+                "force evaluation cheaper per step.");
         ImGui::EndDisabled();
         if (runtime) ImGui::TextDisabled("Stop play mode to edit scene settings.");
     }
@@ -2767,6 +2967,32 @@ private:
         ImGui::PlotLines("Draw calls", drawCallHistory_.data(),
                          static_cast<int>(drawCallHistory_.size()), 0, drawOverlay.c_str(),
                          0.0f, FLT_MAX, ImVec2{0.0f, 64.0f});
+        ImGui::Separator();
+        if (const auto diagnostics = editor_.physicsDiagnostics()) {
+            ImGui::Text("Physics: %zu bodies (%zu dynamic, %zu sleeping), %zu contacts, "
+                        "%zu broadphase pairs",
+                        diagnostics->bodyCount, diagnostics->dynamicCount,
+                        diagnostics->sleepingCount, diagnostics->contactCount,
+                        diagnostics->broadphasePairs);
+            ImGui::Text("Energy %.6g J (kinetic %.6g + potential %.6g)   t=%.2f s, "
+                        "%llu steps",
+                        diagnostics->totalEnergy, diagnostics->kineticEnergy,
+                        diagnostics->potentialEnergy, diagnostics->simulatedTime,
+                        static_cast<unsigned long long>(diagnostics->stepCount));
+            ImGui::Text("Momentum (%.4g, %.4g, %.4g) kg m/s",
+                        diagnostics->momentum.x, diagnostics->momentum.y,
+                        diagnostics->momentum.z);
+            ImGui::TextDisabled("Watch total energy: drift means dt is too large "
+                                "or contacts are injecting energy.");
+        } else {
+            ImGui::TextDisabled("Physics: press Play to build the runtime world "
+                                "(%zu authored bodies).",
+                                static_cast<std::size_t>(std::count_if(
+                                    scene_.entities().begin(), scene_.entities().end(),
+                                    [](const Entity& entity) {
+                                        return entity.physics.has_value();
+                                    })));
+        }
         ImGui::TextDisabled("Stats describe the last drawn frame; CPU frame time is "
                             "measured in the editor loop, GPU time only when the "
                             "device supports timestamp queries.");

@@ -1,0 +1,25 @@
+# M7 rigid-body pile as a scene file: crates, dropped balls, a tumbler.
+# Run: nebula_sandbox --scene assets/scenes/physics-pile.nebula --play
+# or open in nebula_editor and press Play. Stop restores this layout.
+nebula-scene 1
+scene "Physics Pile"
+clear 0.015 0.02 0.035 1
+ambient 0.03 0.035 0.045
+fog 0.36 0.47 0.66 0.007
+environment sky 1 zenith 0.02 0.07 0.30 horizon 0.36 0.50 0.72 ground 0.14 0.12 0.1 skyIntensity 1 ambientIntensity 0.42
+post toneMapping aces exposure 1
+physicsSettings gravity 0 -9.81 0 nBody 0 integrator leapfrog fixedDt 0.0083333
+camera position 0 3.2 9.5 yaw 0 pitch -12 fov 60 near 0.1 far 500
+entity "Ground" mesh Plane scale 60 1 60 albedo 0.45 0.48 0.55 1 roughness 0.95 physics static plane friction 0.8 restitution 0.2
+entity "Crate 1" mesh Cube position -0.95 0.46 0 scale 0.9 0.9 0.9 albedo 0.85 0.4 0.25 1 roughness 0.6 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.05
+entity "Crate 2" mesh Cube position 0 0.46 0 scale 0.9 0.9 0.9 albedo 0.3 0.6 0.9 1 roughness 0.6 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.05
+entity "Crate 3" mesh Cube position 0.95 0.46 0 scale 0.9 0.9 0.9 albedo 0.4 0.8 0.45 1 roughness 0.6 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.05
+entity "Crate 4" mesh Cube position -0.47 1.38 0 scale 0.9 0.9 0.9 albedo 0.95 0.75 0.3 1 roughness 0.6 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.05
+entity "Crate 5" mesh Cube position 0.47 1.38 0 scale 0.9 0.9 0.9 albedo 0.85 0.4 0.25 1 roughness 0.6 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.05
+entity "Crate 6" mesh Cube position 0 2.3 0 scale 0.9 0.9 0.9 albedo 0.3 0.6 0.9 1 roughness 0.6 physics dynamic box halfExtents 0.5 0.5 0.5 friction 0.8 restitution 0.05
+entity "Ball 1" mesh Sphere position -1.6 4.2 0.6 scale 0.64 0.64 0.64 albedo 0.3 0.6 0.95 1 roughness 0.35 physics dynamic sphere radius 0.5 mass 0.5 friction 0.6 restitution 0.45
+entity "Ball 2" mesh Sphere position -0.8 5.2 0.6 scale 0.64 0.64 0.64 albedo 0.4 0.8 0.45 1 roughness 0.35 physics dynamic sphere radius 0.5 mass 0.5 friction 0.6 restitution 0.45
+entity "Ball 3" mesh Sphere position 0 4.2 0.6 scale 0.64 0.64 0.64 albedo 0.95 0.75 0.3 1 roughness 0.35 physics dynamic sphere radius 0.5 mass 0.5 friction 0.6 restitution 0.45
+entity "Ball 4" mesh Sphere position 0.8 5.2 0.6 scale 0.64 0.64 0.64 albedo 0.85 0.4 0.25 1 roughness 0.35 physics dynamic sphere radius 0.5 mass 0.5 friction 0.6 restitution 0.45
+entity "Tumbler" mesh Cube position 2.6 3.4 0.4 rotation 25 10 40 scale 0.8 0.8 0.8 albedo 0.75 0.35 0.85 1 roughness 0.5 physics dynamic box halfExtents 0.5 0.5 0.5 mass 0.8 friction 0.7 restitution 0.25 angularVelocity 2.2 0.7 1.1
+entity "Sun" light directional color 1 0.95 0.85 intensity 3.2 direction 0.45 -1 0.3 castShadow 1 shadowMapSize 2048 shadowExtent 10 shadowBias 0.0005 shadowNormalBias 0.03 shadowFilterRadius 1.5

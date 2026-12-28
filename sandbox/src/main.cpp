@@ -169,12 +169,243 @@ Scene makeDemoScene() {
     return scene;
 }
 
+
+// --- M7 physics demo scenes -------------------------------------------------
+// Each is an ordinary authored Scene with physics components; press Tab
+// (or pass --play) and the runtime snapshot simulates. Authored transforms
+// are the initial conditions, initialVelocity is in the component.
+
+Scene makePhysicsBase(const std::string& name, bool ground) {
+    Scene scene;
+    scene.name = name;
+    scene.camera.transform.position = {0.0f, 3.2f, 9.5f};
+    scene.camera.lookAt({0.0f, 1.2f, 0.0f});
+    scene.environment.skyEnabled = true;
+    scene.environment.zenithColor = {0.02f, 0.07f, 0.30f};
+    scene.environment.horizonColor = {0.36f, 0.50f, 0.72f};
+    scene.environment.groundColor = {0.14f, 0.12f, 0.10f};
+    scene.environment.ambientIntensity = 0.42f;
+    scene.post.toneMapping = ToneMapping::ACES;
+    scene.fogColor = {0.36f, 0.47f, 0.66f};
+    scene.fogDensity = ground ? 0.007f : 0.0f;
+    scene.ambientLight = {0.03f, 0.035f, 0.045f};
+    if (ground) {
+        Entity& floor = scene.createPrimitive("Plane", {0.0f, 0.0f, 0.0f});
+        floor.name = "Ground";
+        floor.transform.scale = {60.0f, 1.0f, 60.0f};
+        floor.material.albedo = {0.45f, 0.48f, 0.55f, 1.0f};
+        floor.material.roughness = 0.95f;
+        floor.material.baseColorMap = makeCheckerTexture(
+            "Ground Checker", 256, 2, {0.34f, 0.37f, 0.44f, 1.0f},
+            {0.50f, 0.52f, 0.58f, 1.0f}, TextureColorSpace::Srgb);
+        floor.material.uvScale = {20.0f, 20.0f};
+        physics::PhysicsComponent plane;
+        plane.type = physics::BodyType::Static;
+        plane.shape = physics::ShapeType::Plane;
+        plane.friction = 0.8;
+        plane.restitution = 0.2;
+        floor.physics = plane;
+        Entity& grid = scene.createPrimitive("Grid", {0.0f, 0.01f, 0.0f});
+        grid.material.unlit = true;
+        grid.editorOnly = true;
+    }
+    Light sun;
+    sun.type = LightType::Directional;
+    sun.color = {1.0f, 0.95f, 0.85f};
+    sun.intensity = 3.2f;
+    sun.direction = glm::normalize(glm::vec3{0.45f, -1.0f, 0.30f});
+    sun.castShadow = true;
+    sun.shadowMapSize = 2048;
+    sun.shadowExtent = 10.0f;
+    sun.shadowBias = 0.0005f;
+    sun.shadowNormalBias = 0.03f;
+    sun.shadowFilterRadius = 1.5f;
+    scene.createLight("Sun", sun, {0.0f, 8.0f, 0.0f});
+    return scene;
+}
+
+Entity& addBody(Scene& scene, const std::string& primitive, const std::string& name,
+                glm::vec3 position, float scale, glm::vec3 albedo,
+                physics::PhysicsComponent component) {
+    Entity& entity = scene.createPrimitive(primitive, position);
+    entity.name = name;
+    entity.transform.scale = glm::vec3{scale};
+    entity.material.albedo = {albedo, 1.0f};
+    entity.material.roughness = 0.45f;
+    entity.physics = component;
+    return entity;
+}
+
+// Central mass + three orbiters (circular, circular, eccentric). Pure
+// N-body: uniform gravity off, G = 1, softening disclosed in settings.
+Scene makeOrbitDemo() {
+    Scene scene = makePhysicsBase("Physics: Orbits", false);
+    scene.camera.transform.position = {0.0f, 7.5f, 10.5f};
+    scene.camera.lookAt({0.0f, 0.0f, 0.0f});
+    scene.physics.gravity = {0.0, 0.0, 0.0};
+    scene.physics.nBodyGravity = true;
+    scene.physics.gravitationalConstant = 1.0;
+    scene.physics.softeningSquared = 0.0004;
+    physics::PhysicsComponent star;
+    star.mass = 20.0;
+    star.radius = 0.6;
+    star.collide = false;
+    star.allowSleep = false;
+    Entity& sun = addBody(scene, "Sphere", "Star", {0.0f, 0.0f, 0.0f}, 1.2f,
+                          {0.98f, 0.75f, 0.25f}, star);
+    sun.material.emissive = {1.0f, 0.65f, 0.20f};
+    sun.material.emissiveIntensity = 2.0f;
+    const struct {
+        const char* name;
+        float radius;
+        float speedScale;
+        float size;
+        glm::vec3 colour;
+    } planets[] = {
+        {"Inner Planet", 3.0f, 1.0f, 0.45f, {0.30f, 0.60f, 0.95f}},
+        {"Outer Planet", 5.2f, 1.0f, 0.65f, {0.35f, 0.80f, 0.45f}},
+        {"Eccentric Comet", 4.2f, 0.72f, 0.35f, {0.90f, 0.45f, 0.30f}},
+    };
+    for (const auto& planet : planets) {
+        physics::PhysicsComponent body;
+        body.mass = 0.01;
+        body.radius = planet.size * 0.5;
+        body.collide = false;
+        body.allowSleep = false;
+        const double speed = std::sqrt(20.0 / planet.radius) * planet.speedScale;
+        body.initialVelocity = {0.0, 0.0, -speed};
+        addBody(scene, "Sphere", planet.name, {planet.radius, 0.0f, 0.0f}, planet.size,
+                planet.colour, body);
+    }
+    return scene;
+}
+
+// The Chenciner-Montgomery figure-eight: three equal masses chasing each
+// other along one curve. Scaled x2.5 in space, masses x5, velocities by
+// sqrt(m/L) so the same solution holds (see tutorial part 17).
+Scene makeFigureEightDemo() {
+    Scene scene = makePhysicsBase("Physics: Figure-Eight", false);
+    scene.camera.transform.position = {0.0f, 8.5f, 7.5f};
+    scene.camera.lookAt({0.0f, 0.0f, 0.0f});
+    scene.physics.gravity = {0.0, 0.0, 0.0};
+    scene.physics.nBodyGravity = true;
+    scene.physics.softeningSquared = 0.0004;
+    const double lengthScale = 2.5;
+    const double mass = 5.0;
+    const double velocityScale = std::sqrt(mass / lengthScale);
+    const physics::Vec3 p{0.97000436, -0.24308753, 0.0};
+    const physics::Vec3 v3{-0.93240737, -0.86473146, 0.0};
+    const glm::vec3 colours[] = {{0.95f, 0.45f, 0.30f}, {0.30f, 0.65f, 0.95f},
+                                 {0.40f, 0.85f, 0.45f}};
+    const physics::Vec3 positions[] = {p * lengthScale, -p * lengthScale, {0.0, 0.0, 0.0}};
+    const physics::Vec3 velocities[] = {-v3 * 0.5 * velocityScale,
+                                        -v3 * 0.5 * velocityScale, v3 * velocityScale};
+    for (int i = 0; i < 3; ++i) {
+        physics::PhysicsComponent body;
+        body.mass = mass;
+        body.radius = 0.3;
+        body.collide = false;
+        body.allowSleep = false;
+        // The classic solution is planar (x, y); Nebula's ground plane is
+        // XZ, so map physics y onto scene z for position and velocity.
+        body.initialVelocity = {velocities[i].x, 0.0, velocities[i].y};
+        Entity& entity = addBody(
+            scene, "Sphere", "Body " + std::to_string(i + 1),
+            {static_cast<float>(positions[i].x), 0.0f,
+             static_cast<float>(positions[i].y)},
+            0.6f, colours[i], body);
+        entity.material.emissive = colours[i];
+        entity.material.emissiveIntensity = 0.6f;
+    }
+    return scene;
+}
+
+// 48 spheres launched upward in a deterministic cone; they bounce, roll
+// and settle (sleeping). Uniform gravity + sphere/plane/sphere contacts.
+Scene makeFountainDemo() {
+    Scene scene = makePhysicsBase("Physics: Fountain", true);
+    std::uint32_t state = 12345; // deterministic LCG, same fountain every run
+    const auto nextRandom = [&state] {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<double>((state >> 8) & 0xFFFFFF) / 16777216.0;
+    };
+    for (int i = 0; i < 48; ++i) {
+        physics::PhysicsComponent body;
+        body.mass = 0.2;
+        body.radius = 0.14;
+        body.restitution = 0.55;
+        body.friction = 0.5;
+        const double angle = nextRandom() * 6.283185307;
+        const double spread = 0.4 + nextRandom() * 1.1;
+        body.initialVelocity = {std::cos(angle) * spread, 6.5 + nextRandom() * 2.5,
+                                std::sin(angle) * spread};
+        const float hue = static_cast<float>(i) / 48.0f;
+        addBody(scene, "Sphere", "Drop " + std::to_string(i + 1),
+                {static_cast<float>(std::cos(angle) * 0.3), 0.4f,
+                 static_cast<float>(std::sin(angle) * 0.3)},
+                0.28f, {0.35f + 0.6f * hue, 0.55f, 0.95f - 0.5f * hue}, body);
+    }
+    return scene;
+}
+
+// Box stack + dropped spheres + one tumbling box: rigid-body rotation,
+// friction and resting contacts.
+Scene makePileDemo() {
+    Scene scene = makePhysicsBase("Physics: Rigid-Body Pile", true);
+    const glm::vec3 colours[] = {{0.85f, 0.40f, 0.25f}, {0.30f, 0.60f, 0.90f},
+                                 {0.40f, 0.80f, 0.45f}, {0.95f, 0.75f, 0.30f}};
+    int index = 0;
+    for (int layer = 0; layer < 3; ++layer) {
+        for (int i = 0; i < 3 - layer; ++i) {
+            physics::PhysicsComponent box;
+            box.shape = physics::ShapeType::Box;
+            box.halfExtents = {0.45, 0.45, 0.45};
+            box.mass = 1.0;
+            box.restitution = 0.05;
+            box.friction = 0.8;
+            ++index;
+            Entity& entity = addBody(
+                scene, "Cube", "Crate " + std::to_string(index),
+                {-0.95f + static_cast<float>(i) * 0.95f +
+                     static_cast<float>(layer) * 0.47f,
+                 0.46f + static_cast<float>(layer) * 0.92f, 0.0f},
+                0.9f, colours[index % 4], box);
+            entity.transform.setEulerDegrees(
+                {0.0f, static_cast<float>((index * 7) % 13) - 6.0f, 0.0f});
+        }
+    }
+    for (int i = 0; i < 5; ++i) {
+        physics::PhysicsComponent ball;
+        ball.mass = 0.5;
+        ball.radius = 0.32;
+        ball.restitution = 0.45;
+        ball.friction = 0.6;
+        addBody(scene, "Sphere", "Ball " + std::to_string(i + 1),
+                {-1.6f + static_cast<float>(i) * 0.8f, 4.2f + static_cast<float>(i % 2),
+                 0.6f},
+                0.64f, colours[(i + 1) % 4], ball);
+    }
+    physics::PhysicsComponent tumbler;
+    tumbler.shape = physics::ShapeType::Box;
+    tumbler.halfExtents = {0.4, 0.4, 0.4};
+    tumbler.mass = 0.8;
+    tumbler.restitution = 0.25;
+    tumbler.friction = 0.7;
+    tumbler.initialAngularVelocity = {2.2, 0.7, 1.1};
+    Entity& entity = addBody(scene, "Cube", "Tumbler", {2.6f, 3.4f, 0.4f}, 0.8f,
+                             {0.75f, 0.35f, 0.85f}, tumbler);
+    entity.transform.setEulerDegrees({25.0f, 10.0f, 40.0f});
+    return scene;
+}
+
 class SandboxExperiment final : public Experiment {
 public:
     Application* app = nullptr;
     Scene scene = makeDemoScene();
     Editor editor;
     std::string screenshotAtStart;
+    int screenshotAfterFrames = 0; // >0: capture on that frame instead
+    bool autoPlay = false;         // --play: enter play mode immediately
     // Post override (4 cycles tone mapping, Shift+Left/Right exposure, or
     // --exposure/--tonemap). Applied over the scene's own post settings
     // only once the user touches it, so a loaded scene file keeps its
@@ -190,6 +421,7 @@ public:
         // nothing moves, so the authored scene cannot drift by being viewed.
         if (!editor.inRuntime()) return;
         time_ += dt;
+        editor.stepPhysics(dt); // M7: runtime bodies -> runtime transforms
         if (Entity* pivot = findByName("Orbit Pivot")) {
             const glm::quat turn =
                 glm::angleAxis(static_cast<float>(dt * 0.9), glm::vec3{0.0f, 1.0f, 0.0f});
@@ -324,7 +556,13 @@ public:
         }
         wasLeftDown_ = input.mouseDown(MouseButton::Left);
 
-        if (!screenshotAtStart.empty() && app) {
+        if (autoPlay && editor.runtime == RuntimeState::Editing) {
+            (void)editor.play();
+            autoPlay = false;
+        }
+        ++frameCount_;
+        if (!screenshotAtStart.empty() && app &&
+            (screenshotAfterFrames <= 0 || frameCount_ >= screenshotAfterFrames)) {
             app->requestScreenshot(screenshotAtStart);
             screenshotAtStart.clear();
         }
@@ -383,6 +621,7 @@ private:
     }
 
     double time_ = 0.0;
+    int frameCount_ = 0;
     bool wasLooking_ = false;
     bool wasLeftDown_ = false;
     bool dragging_ = false;
@@ -400,6 +639,9 @@ int main(int argc, char** argv) {
         config.renderer.validationErrors = &validationErrors;
         std::string scenePath;
         std::string modelPath;
+        std::string physicsDemo;
+        bool autoPlay = false;
+        int screenshotAfter = 0;
         std::string screenshotPath;
         bool postOverridden = false;
         ToneMapping toneMapping = ToneMapping::ACES;
@@ -411,8 +653,15 @@ int main(int argc, char** argv) {
         // --model P       import a glTF/GLB model into the scene at the origin
         // --exposure X    override exposure (tone mapping input multiplier)
         // --tonemap M     override tone mapping: aces | reinhard | none
+        // --physics-demo D  orbit | figure-eight | fountain | pile
+        // --play          enter play mode immediately (physics runs)
+        // --screenshot-after N  capture the screenshot on frame N
         for (int i = 1; i < argc; ++i) {
             const std::string_view argument = argv[i];
+            if (argument == "--play") {
+                autoPlay = true;
+                continue;
+            }
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
             bool ok = !value.empty();
             if (argument == "--frames") {
@@ -424,6 +673,14 @@ int main(int argc, char** argv) {
                 scenePath = value;
             } else if (argument == "--model") {
                 modelPath = value;
+            } else if (argument == "--physics-demo") {
+                physicsDemo = value;
+                ok = physicsDemo == "orbit" || physicsDemo == "figure-eight" ||
+                     physicsDemo == "fountain" || physicsDemo == "pile";
+            } else if (argument == "--screenshot-after") {
+                ok = std::from_chars(value.data(), value.data() + value.size(),
+                                     screenshotAfter)
+                         .ec == std::errc{};
             } else if (argument == "--exposure") {
                 ok = std::from_chars(value.data(), value.data() + value.size(), exposure).ec ==
                      std::errc{};
@@ -440,7 +697,9 @@ int main(int argc, char** argv) {
             if (!ok) {
                 std::fputs("Usage: nebula_sandbox [--frames N] [--screenshot path.ppm] "
                            "[--scene path.nebula] [--model path.gltf|path.glb] "
-                           "[--exposure X] [--tonemap aces|reinhard|none]\n",
+                           "[--exposure X] [--tonemap aces|reinhard|none] "
+                           "[--physics-demo orbit|figure-eight|fountain|pile] [--play] "
+                           "[--screenshot-after N]\n",
                            stderr);
                 return 1;
             }
@@ -455,6 +714,17 @@ int main(int argc, char** argv) {
             experiment.postOverridden = postOverridden;
             experiment.toneMapping = toneMapping;
             experiment.exposure = exposure;
+            experiment.autoPlay = autoPlay;
+            experiment.screenshotAfterFrames = screenshotAfter;
+            if (!physicsDemo.empty()) {
+                experiment.scene = physicsDemo == "orbit"         ? makeOrbitDemo()
+                                   : physicsDemo == "figure-eight" ? makeFigureEightDemo()
+                                   : physicsDemo == "fountain"     ? makeFountainDemo()
+                                                                   : makePileDemo();
+                experiment.editor.scene = &experiment.scene;
+                log::info("Physics demo '{}': {} entities (Tab or --play to simulate)",
+                          physicsDemo, experiment.scene.size());
+            }
             if (!scenePath.empty()) {
                 experiment.scene = loadScene(scenePath);
                 experiment.editor.scene = &experiment.scene;
