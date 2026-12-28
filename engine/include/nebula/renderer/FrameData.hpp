@@ -1,7 +1,9 @@
 #pragma once
 
 #include "nebula/renderer/Environment.hpp"
+#include "nebula/renderer/Instancing.hpp"
 #include "nebula/renderer/Light.hpp"
+#include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/Material.hpp"
 #include "nebula/renderer/Mesh.hpp"
 
@@ -9,6 +11,7 @@
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
+#include <cstdint>
 #include <vector>
 
 namespace nebula {
@@ -20,6 +23,35 @@ struct DrawItem {
     glm::mat4 model{1.0f};
     Material material;
     bool selected = false; // editor highlight
+};
+
+// One GPU particle system to simulate and draw (M9). id is the stable
+// identity the renderer keys its GPU buffer on (the entity id when the
+// scene builds the frame): the same id across frames is the same system
+// continuing, a new id starts fresh, and changing config.seed resets.
+// emitterWorld is the emitter entity's world matrix; bounds are the
+// frustum-culling sphere (centre in world space).
+struct ParticleDrawItem {
+    std::uint64_t id = 0;
+    ParticleComponent config;
+    glm::mat4 emitterWorld{1.0f};
+    glm::vec3 boundsCenter{0.0f};
+    float boundsRadius = 10.0f;
+    bool selected = false;
+};
+
+// One instanced draw (M9): a mesh, a material and every instance's
+// transform + tint. The renderer uploads the instance list through its
+// streaming ring buffer and issues exactly one draw call. Culling is
+// per-item against the bounds sphere (see InstancingComponent).
+struct InstancedDrawItem {
+    MeshPtr mesh;
+    Material material;
+    std::vector<InstanceData> instances;
+    glm::vec3 boundsCenter{0.0f};
+    float boundsRadius = 10.0f;
+    bool castShadow = true;
+    bool selected = false;
 };
 
 // Everything the renderer needs to draw one frame, with no Vulkan types.
@@ -38,13 +70,23 @@ struct FrameData {
     EnvironmentSettings environment;
     PostSettings post;
     std::vector<DrawItem> items;
+    std::vector<InstancedDrawItem> instancedItems;
+    std::vector<ParticleDrawItem> particleSystems;
     std::vector<Light> lights; // renderer uses at most kMaxLights
     bool wireframe = false;    // debug view: draw triangles as lines
+    // Simulation clock for GPU particles: seconds since the previous
+    // frame (0 = paused; the compute dispatch is skipped) and total
+    // elapsed seconds. Front-ends own the clock; the renderer clamps
+    // deltaTime so a hitch cannot teleport particles.
+    float deltaTime = 0.0f;
+    float time = 0.0f;
 
     static constexpr std::size_t kMaxLights = 8;
 
     void clear() {
         items.clear();
+        instancedItems.clear();
+        particleSystems.clear();
         lights.clear();
     }
 };

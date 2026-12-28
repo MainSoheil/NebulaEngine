@@ -108,6 +108,12 @@ public:
     void setCloth(EntityId id, std::optional<physics::ClothComponent> component);
     void setSoftBody(EntityId id,
                      std::optional<physics::SoftBodyComponent> component);
+    // GPU particles / instancing (M9). Undoable like setPhysics; refused
+    // while playing. The GPU simulation state is keyed by entity id in
+    // the renderer, so editing parameters live-updates the running
+    // system; changing the seed or growing maxParticles resets it.
+    void setParticles(EntityId id, std::optional<ParticleComponent> component);
+    void setInstancing(EntityId id, std::optional<InstancingComponent> component);
     // Step the runtime physics world by one fixed dt and write transforms
     // into the runtime scene. Front-ends call this from fixedUpdate while
     // playing (and once per single-step while paused). No-op in edit mode.

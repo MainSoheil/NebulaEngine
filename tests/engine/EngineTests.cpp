@@ -7,6 +7,8 @@
 #include "nebula/physics/Physics.hpp"
 #include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/renderer/Frustum.hpp"
+#include "nebula/renderer/Instancing.hpp"
+#include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/RenderMath.hpp"
 #include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
@@ -18,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
 #include <iostream>
 #include <numbers>
 #include <string>
@@ -2246,6 +2249,222 @@ void physicsM8Serialization() {
     CHECK(bridge.world().diagnostics().jointCount == 2);
 }
 
+void particleConfigValidation() {
+    ParticleComponent good;
+    CHECK(!good.validationError().has_value());
+    CHECK(good.estimatedAlive() > 0.0f);
+    CHECK(good.autoCullingRadius() > 1.0f);
+    // Rate-limited steady state: rate * lifetime, capped by capacity.
+    ParticleComponent rated;
+    rated.maxParticles = 100000;
+    rated.emissionRate = 1000.0f;
+    rated.lifetime = 2.0f;
+    CHECK(near(rated.estimatedAlive(), 2000.0f));
+    rated.emissionRate = 0.0f; // initial fill only
+    CHECK(near(rated.estimatedAlive(), 100000.0f));
+    // Every broken field is reported, and sanitized() repairs it.
+    ParticleComponent bad;
+    bad.maxParticles = 0;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().maxParticles == 1);
+    bad = ParticleComponent{};
+    bad.lifetime = -1.0f;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().lifetime > 0.0f);
+    bad = ParticleComponent{};
+    bad.direction = {0.0f, 0.0f, 0.0f};
+    CHECK(bad.validationError().has_value());
+    CHECK(nearVec(bad.sanitized().direction, {0.0f, 1.0f, 0.0f}));
+    bad = ParticleComponent{};
+    bad.startColor = {std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 2.0f};
+    CHECK(bad.validationError().has_value());
+    const ParticleComponent repaired = bad.sanitized();
+    CHECK(std::isfinite(repaired.startColor.r));
+    CHECK(repaired.startColor.a <= 1.0f);
+    bad = ParticleComponent{};
+    bad.restitution = 4.0f;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().restitution == 1.0f);
+    // Workgroup arithmetic the dispatch sizing relies on.
+    CHECK(particleWorkgroupCount(0, 256) == 0);
+    CHECK(particleWorkgroupCount(1, 256) == 1);
+    CHECK(particleWorkgroupCount(256, 256) == 1);
+    CHECK(particleWorkgroupCount(257, 256) == 2);
+    CHECK(particleWorkgroupCount(120000, 256) == 469);
+    CHECK(particleWorkgroupCount(100, 0) == 0);
+}
+
+void instancingPacking() {
+    InstancingComponent field;
+    field.columns = 10;
+    field.rows = 8;
+    field.layers = 2;
+    field.spacing = 2.0f;
+    field.jitter = 0.0f;
+    field.rotationJitterDegrees = 0.0f;
+    field.scaleMin = field.scaleMax = 1.0f;
+    CHECK(!field.validationError().has_value());
+    CHECK(field.instanceCount() == 160);
+    const std::vector<InstanceData> instances =
+        generateInstances(field, glm::mat4{1.0f});
+    CHECK(instances.size() == 160);
+    // No jitter/rotation/scale: first instance sits at the grid corner,
+    // centred field: x from -(10-1)/2*2 = -9, z from -(8-1)/2*2 = -7.
+    CHECK(nearVec(glm::vec3{instances.front().model[3]}, {-9.0f, 0.0f, -7.0f}));
+    CHECK(nearVec(glm::vec3{instances.back().model[3]}, {9.0f, 2.0f, 7.0f}));
+    // Deterministic: same recipe, same field, bit for bit.
+    InstancingComponent jittered;
+    jittered.columns = 16;
+    jittered.rows = 16;
+    const auto first = generateInstances(jittered, glm::mat4{1.0f});
+    const auto second = generateInstances(jittered, glm::mat4{1.0f});
+    CHECK(first.size() == second.size());
+    bool identical = true;
+    for (std::size_t i = 0; i < first.size(); ++i)
+        identical = identical && first[i].model == second[i].model &&
+                    first[i].color == second[i].color;
+    CHECK(identical);
+    // A different seed is a different field.
+    jittered.seed += 1;
+    const auto reseeded = generateInstances(jittered, glm::mat4{1.0f});
+    CHECK(reseeded.front().model != first.front().model);
+    // Colours stay inside the A-B segment (per channel, alpha included).
+    for (const InstanceData& instance : first) {
+        for (int channel = 0; channel < 4; ++channel) {
+            const float low = std::min(jittered.colorA[channel], jittered.colorB[channel]);
+            const float high = std::max(jittered.colorA[channel], jittered.colorB[channel]);
+            CHECK(instance.color[channel] >= low - 1e-6f &&
+                  instance.color[channel] <= high + 1e-6f);
+        }
+    }
+    // Base matrix composes: translating the field translates instances.
+    const glm::mat4 moved = glm::translate(glm::mat4{1.0f}, glm::vec3{100.0f, 0.0f, 0.0f});
+    const auto shifted = generateInstances(field, moved);
+    CHECK(nearVec(glm::vec3{shifted.front().model[3]}, {91.0f, 0.0f, -7.0f}));
+    // Validation + sanitized clamps, including the total-count cap.
+    InstancingComponent bad;
+    bad.columns = 0;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().columns == 1);
+    bad = InstancingComponent{};
+    bad.columns = bad.rows = bad.layers = 512;
+    CHECK(bad.instanceCount() <= 262144);
+    bad = InstancingComponent{};
+    bad.scaleMin = 2.0f;
+    bad.scaleMax = 1.0f;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().scaleMax >= bad.sanitized().scaleMin);
+    CHECK(field.boundsRadius(0.5f) > 9.0f);
+}
+
+void particleAndInstancingSerialization() {
+    Scene scene;
+    Entity& emitter = scene.create("Fountain");
+    emitter.transform.position = {1.0f, 0.5f, -2.0f};
+    ParticleComponent particles;
+    particles.maxParticles = 120000;
+    particles.emissionRate = 30000.0f;
+    particles.lifetime = 2.5f;
+    particles.shape = EmitterShape::Cone;
+    particles.coneAngleDegrees = 14.0f;
+    particles.speed = 9.5f;
+    particles.attractorOffset = {0.0f, 4.0f, 0.0f};
+    particles.attractorStrength = 25.0f;
+    particles.repulsorStrength = 3.0f;
+    particles.sphereOffset = {2.0f, 1.0f, 0.0f};
+    particles.sphereRadius = 0.75f;
+    particles.startColor = {2.0f, 1.2f, 0.4f, 1.0f};
+    particles.endColor = {0.8f, 0.2f, 0.1f, 0.0f};
+    particles.blendMode = ParticleBlendMode::Alpha;
+    particles.looping = false;
+    particles.worldSpace = false;
+    particles.seed = 42;
+    emitter.particles = particles;
+    Entity& field = scene.createPrimitive("Cube", {0.0f, 0.5f, 0.0f});
+    field.name = "Crate Field";
+    InstancingComponent instancing;
+    instancing.columns = 48;
+    instancing.rows = 40;
+    instancing.layers = 2;
+    instancing.spacing = 1.35f;
+    instancing.seed = 99;
+    instancing.castShadow = false;
+    field.instancing = instancing;
+
+    Scene loaded = deserializeScene(serializeScene(scene));
+    const Entity* loadedEmitter = loaded.findByName("Fountain");
+    CHECK(loadedEmitter && loadedEmitter->particles.has_value());
+    if (loadedEmitter && loadedEmitter->particles) {
+        const ParticleComponent& p = *loadedEmitter->particles;
+        CHECK(p.maxParticles == 120000);
+        CHECK(near(p.emissionRate, 30000.0f, 1.0f));
+        CHECK(near(p.lifetime, 2.5f));
+        CHECK(p.shape == EmitterShape::Cone);
+        CHECK(near(p.coneAngleDegrees, 14.0f));
+        CHECK(near(p.speed, 9.5f));
+        CHECK(near(p.attractorStrength, 25.0f));
+        CHECK(near(p.repulsorStrength, 3.0f));
+        CHECK(near(p.sphereRadius, 0.75f));
+        CHECK(near(p.startColor.r, 2.0f));
+        CHECK(p.blendMode == ParticleBlendMode::Alpha);
+        CHECK(!p.looping);
+        CHECK(!p.worldSpace);
+        CHECK(p.seed == 42);
+        CHECK(!p.validationError().has_value());
+    }
+    const Entity* loadedField = loaded.findByName("Crate Field");
+    CHECK(loadedField && loadedField->instancing.has_value());
+    CHECK(loadedField && loadedField->mesh != nullptr); // mesh name kept
+    if (loadedField && loadedField->instancing) {
+        CHECK(loadedField->instancing->columns == 48);
+        CHECK(loadedField->instancing->rows == 40);
+        CHECK(loadedField->instancing->layers == 2);
+        CHECK(near(loadedField->instancing->spacing, 1.35f));
+        CHECK(loadedField->instancing->seed == 99);
+        CHECK(!loadedField->instancing->castShadow);
+        CHECK(loadedField->instancing->instanceCount() == 48u * 40u * 2u);
+    }
+    // The loaded scene builds particle + instanced frame items, and the
+    // instanced entity does not also emit a single draw.
+    FrameData frame;
+    loaded.buildFrame(frame, 16.0f / 9.0f, false, kNoEntity, 1.0f / 60.0f, 1.0f);
+    CHECK(frame.particleSystems.size() == 1);
+    CHECK(frame.instancedItems.size() == 1);
+    if (!frame.instancedItems.empty())
+        CHECK(frame.instancedItems.front().instances.size() == 48u * 40u * 2u);
+    CHECK(frame.items.empty());
+    CHECK(near(frame.deltaTime, 1.0f / 60.0f));
+}
+
+void particleEditorUndo() {
+    Scene scene;
+    const EntityId id = scene.create("Emitter").id; // id, not a reference:
+    // undo restores a scene snapshot and would dangle a reference
+    Editor editor;
+    editor.scene = &scene;
+    ParticleComponent particles;
+    particles.maxParticles = 5000;
+    editor.setParticles(id, particles);
+    CHECK(scene.find(id)->particles.has_value());
+    InstancingComponent instancing;
+    instancing.columns = 4;
+    editor.setInstancing(id, instancing);
+    CHECK(scene.find(id)->instancing.has_value());
+    CHECK(editor.undo()); // instancing edit
+    CHECK(!scene.find(id)->instancing.has_value());
+    CHECK(scene.find(id)->particles.has_value());
+    CHECK(editor.undo()); // particle edit
+    CHECK(!scene.find(id)->particles.has_value());
+    CHECK(editor.redo());
+    CHECK(scene.find(id)->particles.has_value());
+    CHECK(scene.find(id)->particles->maxParticles == 5000);
+    // Refused while playing, like every authored mutation.
+    CHECK(editor.play());
+    editor.setParticles(id, std::nullopt);
+    CHECK(scene.find(id)->particles.has_value());
+    CHECK(editor.stop());
+}
+
 int main() {
     transformBasics();
     cameraBasics();
@@ -2292,6 +2511,10 @@ int main() {
     physicsM8Determinism();
     physicsM8SceneIsolation();
     physicsM8Serialization();
+    particleConfigValidation();
+    instancingPacking();
+    particleAndInstancingSerialization();
+    particleEditorUndo();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

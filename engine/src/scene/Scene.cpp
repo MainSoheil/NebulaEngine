@@ -109,8 +109,11 @@ void Scene::clear() {
     nextId_ = 1;
 }
 
-void Scene::buildFrame(FrameData& frame, float aspect, bool editorMode, EntityId selected) const {
+void Scene::buildFrame(FrameData& frame, float aspect, bool editorMode, EntityId selected,
+                       float deltaTime, float time) const {
     frame.clear();
+    frame.deltaTime = deltaTime;
+    frame.time = time;
     frame.clearColor = clearColor;
     frame.view = camera.viewMatrix();
     frame.projection = camera.projectionMatrix(aspect);
@@ -137,8 +140,35 @@ void Scene::buildFrame(FrameData& frame, float aspect, bool editorMode, EntityId
 
     for (const Entity& entity : entities_) {
         if (!entity.visible || (entity.editorOnly && !editorMode)) continue;
-        if (entity.mesh) {
-            frame.items.push_back({entity.mesh, world[entity.id], entity.material, entity.id == selected});
+        const glm::mat4& entityWorld = world[entity.id];
+        if (entity.instancing && entity.mesh) {
+            // Instancing replaces the single draw: same mesh/material,
+            // one draw call for the whole generated field.
+            InstancedDrawItem item;
+            item.mesh = entity.mesh;
+            item.material = entity.material;
+            item.instances = generateInstances(*entity.instancing, entityWorld);
+            item.boundsCenter = glm::vec3{entityWorld[3]};
+            const float worldScale = std::max({glm::length(glm::vec3{entityWorld[0]}),
+                                               glm::length(glm::vec3{entityWorld[1]}),
+                                               glm::length(glm::vec3{entityWorld[2]})});
+            item.boundsRadius =
+                entity.instancing->boundsRadius(entity.mesh->bounds().radius()) * worldScale;
+            item.castShadow = entity.instancing->castShadow;
+            item.selected = entity.id == selected;
+            frame.instancedItems.push_back(std::move(item));
+        } else if (entity.mesh) {
+            frame.items.push_back({entity.mesh, entityWorld, entity.material, entity.id == selected});
+        }
+        if (entity.particles) {
+            ParticleDrawItem item;
+            item.id = entity.id;
+            item.config = *entity.particles;
+            item.emitterWorld = entityWorld;
+            item.boundsCenter = glm::vec3{entityWorld[3]};
+            item.boundsRadius = entity.particles->autoCullingRadius();
+            item.selected = entity.id == selected;
+            frame.particleSystems.push_back(item);
         }
         if (entity.light && frame.lights.size() < FrameData::kMaxLights) {
             Light light = *entity.light;

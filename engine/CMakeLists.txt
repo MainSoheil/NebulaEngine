@@ -18,6 +18,8 @@ add_library(nebula_engine STATIC
     src/platform/sdl/VulkanBridge.cpp
     src/platform/sdl/Window.cpp
     src/renderer/Frustum.cpp
+    src/renderer/Instancing.cpp
+    src/renderer/Particles.cpp
     src/renderer/Mesh.cpp
     src/renderer/Texture.cpp
     src/renderer/vulkan/Renderer.cpp

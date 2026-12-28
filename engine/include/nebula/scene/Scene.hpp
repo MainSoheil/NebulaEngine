@@ -3,6 +3,8 @@
 #include "nebula/physics/Physics.hpp"
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/FrameData.hpp"
+#include "nebula/renderer/Instancing.hpp"
+#include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/Light.hpp"
 #include "nebula/renderer/Material.hpp"
 #include "nebula/renderer/Mesh.hpp"
@@ -44,6 +46,15 @@ struct Entity {
     // edit mode the mesh is a static preview of the authored shape.
     std::optional<physics::ClothComponent> cloth;
     std::optional<physics::SoftBodyComponent> softBody;
+    // Authored GPU particle emitter (M9). The entity transform is the
+    // emitter; simulation state lives in the renderer's GPU buffer,
+    // keyed by this entity's id. An entity may also carry a mesh (drawn
+    // normally, e.g. a visible emitter nozzle).
+    std::optional<ParticleComponent> particles;
+    // Authored instanced field (M9): the entity mesh + material drawn
+    // once per generated instance instead of once. Replaces the single
+    // draw for this entity.
+    std::optional<InstancingComponent> instancing;
     bool visible = true;
     bool editorOnly = false; // grid/axes helpers: hidden in play mode
     // glTF import reference, for scene serialization: instead of writing
@@ -95,8 +106,11 @@ public:
     [[nodiscard]] Scene clone() const;
 
     // Fill frame with everything visible. aspect = viewport width / height.
+    // deltaTime/time drive GPU particles (see FrameData); the defaults
+    // (0) leave particles frozen, which is what a still preview wants.
     void buildFrame(FrameData& frame, float aspect, bool editorMode,
-                    EntityId selected = kNoEntity) const;
+                    EntityId selected = kNoEntity, float deltaTime = 0.0f,
+                    float time = 0.0f) const;
 
 private:
     std::deque<Entity> entities_;

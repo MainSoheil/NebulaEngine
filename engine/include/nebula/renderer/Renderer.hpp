@@ -52,6 +52,28 @@ struct RenderStats {
     // True when the frame was rendered into an HDR target and tone mapped
     // (PostSettings), false for a direct-to-swapchain LDR path.
     bool hdrEnabled = false;
+    // Compute / particles / instancing (M9). computeSupported is the
+    // queried device capability; when false, particle systems are
+    // skipped (logged once) and everything else renders normally.
+    // gpuComputeMs is measured with timestamp queries around the
+    // compute dispatches, under the same honesty rules as gpuFrameMs.
+    bool computeSupported = false;
+    bool gpuComputeTimeAvailable = false;
+    float gpuComputeMs = 0.0f;
+    std::uint32_t particleSystems = 0;    // systems simulated this frame
+    std::uint32_t particleCapacity = 0;   // total GPU particle slots
+    std::uint32_t particleDrawCalls = 0;
+    std::uint32_t instancedDrawCalls = 0; // one per instanced item drawn
+    std::uint32_t instancedInstances = 0; // instances across those draws
+    // Streaming dynamic-buffer uploads (M9): bytes copied into the
+    // per-frame ring buffer this frame (dynamic mesh vertices +
+    // instance data) and the CPU time spent writing them. Before M9
+    // the dynamic-mesh part was a synchronous submit-and-wait per mesh
+    // per frame; dynamicUploadCpuMs measures whichever path ran, so
+    // the improvement is a number, not a claim.
+    std::uint64_t streamedBytes = 0;
+    std::uint32_t dynamicUploads = 0;
+    float dynamicUploadCpuMs = 0.0f;
 };
 
 class Renderer {

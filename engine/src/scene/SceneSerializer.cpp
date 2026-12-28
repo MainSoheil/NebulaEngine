@@ -5,6 +5,7 @@
 #include "nebula/core/Log.hpp"
 #include "nebula/renderer/Texture.hpp"
 
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <optional>
@@ -139,6 +140,23 @@ const char* jointTypeName(physics::JointType type) {
     case physics::JointType::Spring: return "spring";
     }
     return "ballSocket";
+}
+
+const char* emitterShapeName(EmitterShape shape) {
+    switch (shape) {
+    case EmitterShape::Point: return "point";
+    case EmitterShape::Cone: return "cone";
+    case EmitterShape::Box: return "box";
+    }
+    return "point";
+}
+
+const char* particleBlendName(ParticleBlendMode mode) {
+    switch (mode) {
+    case ParticleBlendMode::Additive: return "additive";
+    case ParticleBlendMode::Alpha: return "alpha";
+    }
+    return "additive";
 }
 
 const char* shapeTypeName(physics::ShapeType shape) {
@@ -424,6 +442,49 @@ std::string serializeScene(const Scene& scene) {
                 d.compliance, d.shearCompliance, d.pressureCompliance, d.damping,
                 d.thickness, d.friction, d.substeps, d.initialVelocity.x,
                 d.initialVelocity.y, d.initialVelocity.z);
+        }
+        // GPU particles / instancing (M9) go after the M8 keys, last on
+        // the line: an older build stops at the first unknown key and
+        // keeps everything before it.
+        if (entity.particles) {
+            const ParticleComponent& pc = *entity.particles;
+            out << std::format(
+                " particles {} {:.6g} {:.6g} particleShape {} particleConeAngle {:.6g} "
+                "particleBoxExtents {:.6g} {:.6g} {:.6g} particleDirection {:.6g} {:.6g} "
+                "{:.6g} particleSpeed {:.6g} particleSpeedJitter {:.6g} "
+                "particleLifetimeJitter {:.6g} particleGravity {:.6g} {:.6g} {:.6g} "
+                "particleDrag {:.6g} particleAttractor {:.6g} {:.6g} {:.6g} {:.6g} "
+                "particleRepulsor {:.6g} {:.6g} {:.6g} {:.6g} particlePlane {} {:.6g} "
+                "particleRestitution {:.6g} particleBounceFriction {:.6g} "
+                "particleSphere {:.6g} {:.6g} {:.6g} {:.6g} particleSize {:.6g} {:.6g} "
+                "particleStartColor {:.6g} {:.6g} {:.6g} {:.6g} particleEndColor {:.6g} "
+                "{:.6g} {:.6g} {:.6g} particleBlend {} particleLooping {} "
+                "particleWorldSpace {} particleSeed {} particleCullingRadius {:.6g}",
+                pc.maxParticles, pc.emissionRate, pc.lifetime, emitterShapeName(pc.shape),
+                pc.coneAngleDegrees, pc.boxExtents.x, pc.boxExtents.y, pc.boxExtents.z,
+                pc.direction.x, pc.direction.y, pc.direction.z, pc.speed, pc.speedJitter,
+                pc.lifetimeJitter, pc.gravity.x, pc.gravity.y, pc.gravity.z, pc.drag,
+                pc.attractorOffset.x, pc.attractorOffset.y, pc.attractorOffset.z,
+                pc.attractorStrength, pc.repulsorOffset.x, pc.repulsorOffset.y,
+                pc.repulsorOffset.z, pc.repulsorStrength, pc.collidePlane ? 1 : 0,
+                pc.planeHeight, pc.restitution, pc.bounceFriction, pc.sphereOffset.x,
+                pc.sphereOffset.y, pc.sphereOffset.z, pc.sphereRadius, pc.startSize, pc.endSize,
+                pc.startColor.r, pc.startColor.g, pc.startColor.b, pc.startColor.a,
+                pc.endColor.r, pc.endColor.g, pc.endColor.b, pc.endColor.a,
+                particleBlendName(pc.blendMode), pc.looping ? 1 : 0, pc.worldSpace ? 1 : 0,
+                pc.seed, pc.cullingRadius);
+        }
+        if (entity.instancing) {
+            const InstancingComponent& in = *entity.instancing;
+            out << std::format(
+                " instancing {} {} {} instancingSpacing {:.6g} instancingJitter {:.6g} "
+                "instancingScale {:.6g} {:.6g} instancingRotationJitter {:.6g} "
+                "instancingColorA {:.6g} {:.6g} {:.6g} {:.6g} instancingColorB {:.6g} "
+                "{:.6g} {:.6g} {:.6g} instancingSeed {} instancingCastShadow {}",
+                in.columns, in.rows, in.layers, in.spacing, in.jitter, in.scaleMin,
+                in.scaleMax, in.rotationJitterDegrees, in.colorA.r, in.colorA.g,
+                in.colorA.b, in.colorA.a, in.colorB.r, in.colorB.g, in.colorB.b,
+                in.colorB.a, in.seed, in.castShadow ? 1 : 0);
         }
         out << '\n';
     }
@@ -841,7 +902,98 @@ Scene deserializeScene(const std::string& text) {
                 else if (key == "softInitialVelocity" && entity.softBody) {
                     const glm::vec3 v = reader.vec3();
                     entity.softBody->definition.initialVelocity = {v.x, v.y, v.z};
-                }
+                } else if (key == "particles") {
+                    ParticleComponent particles;
+                    particles.maxParticles =
+                        static_cast<std::uint32_t>(std::max(reader.number(), 0.0f));
+                    particles.emissionRate = reader.number();
+                    particles.lifetime = reader.number();
+                    entity.particles = particles;
+                } else if (key == "particleShape" && entity.particles) {
+                    const std::string shape = reader.next();
+                    entity.particles->shape = shape == "cone" ? EmitterShape::Cone
+                                              : shape == "box" ? EmitterShape::Box
+                                                               : EmitterShape::Point;
+                } else if (key == "particleConeAngle" && entity.particles)
+                    entity.particles->coneAngleDegrees = reader.number();
+                else if (key == "particleBoxExtents" && entity.particles)
+                    entity.particles->boxExtents = reader.vec3();
+                else if (key == "particleDirection" && entity.particles)
+                    entity.particles->direction = reader.vec3();
+                else if (key == "particleSpeed" && entity.particles)
+                    entity.particles->speed = reader.number();
+                else if (key == "particleSpeedJitter" && entity.particles)
+                    entity.particles->speedJitter = reader.number();
+                else if (key == "particleLifetimeJitter" && entity.particles)
+                    entity.particles->lifetimeJitter = reader.number();
+                else if (key == "particleGravity" && entity.particles)
+                    entity.particles->gravity = reader.vec3();
+                else if (key == "particleDrag" && entity.particles)
+                    entity.particles->drag = reader.number();
+                else if (key == "particleAttractor" && entity.particles) {
+                    entity.particles->attractorOffset = reader.vec3();
+                    entity.particles->attractorStrength = reader.number();
+                } else if (key == "particleRepulsor" && entity.particles) {
+                    entity.particles->repulsorOffset = reader.vec3();
+                    entity.particles->repulsorStrength = reader.number();
+                } else if (key == "particlePlane" && entity.particles) {
+                    entity.particles->collidePlane = reader.number() != 0.0f;
+                    entity.particles->planeHeight = reader.number();
+                } else if (key == "particleRestitution" && entity.particles)
+                    entity.particles->restitution = reader.number();
+                else if (key == "particleBounceFriction" && entity.particles)
+                    entity.particles->bounceFriction = reader.number();
+                else if (key == "particleSphere" && entity.particles) {
+                    entity.particles->sphereOffset = reader.vec3();
+                    entity.particles->sphereRadius = reader.number();
+                } else if (key == "particleSize" && entity.particles) {
+                    entity.particles->startSize = reader.number();
+                    entity.particles->endSize = reader.number();
+                } else if (key == "particleStartColor" && entity.particles) {
+                    const glm::vec3 rgb = reader.vec3();
+                    entity.particles->startColor = {rgb, reader.number()};
+                } else if (key == "particleEndColor" && entity.particles) {
+                    const glm::vec3 rgb = reader.vec3();
+                    entity.particles->endColor = {rgb, reader.number()};
+                } else if (key == "particleBlend" && entity.particles) {
+                    entity.particles->blendMode = reader.next() == "alpha"
+                                                      ? ParticleBlendMode::Alpha
+                                                      : ParticleBlendMode::Additive;
+                } else if (key == "particleLooping" && entity.particles)
+                    entity.particles->looping = reader.number() != 0.0f;
+                else if (key == "particleWorldSpace" && entity.particles)
+                    entity.particles->worldSpace = reader.number() != 0.0f;
+                else if (key == "particleSeed" && entity.particles)
+                    entity.particles->seed =
+                        static_cast<std::uint32_t>(std::max(reader.number(), 0.0f));
+                else if (key == "particleCullingRadius" && entity.particles)
+                    entity.particles->cullingRadius = reader.number();
+                else if (key == "instancing") {
+                    InstancingComponent instancing;
+                    instancing.columns = static_cast<int>(reader.number());
+                    instancing.rows = static_cast<int>(reader.number());
+                    instancing.layers = static_cast<int>(reader.number());
+                    entity.instancing = instancing;
+                } else if (key == "instancingSpacing" && entity.instancing)
+                    entity.instancing->spacing = reader.number();
+                else if (key == "instancingJitter" && entity.instancing)
+                    entity.instancing->jitter = reader.number();
+                else if (key == "instancingScale" && entity.instancing) {
+                    entity.instancing->scaleMin = reader.number();
+                    entity.instancing->scaleMax = reader.number();
+                } else if (key == "instancingRotationJitter" && entity.instancing)
+                    entity.instancing->rotationJitterDegrees = reader.number();
+                else if (key == "instancingColorA" && entity.instancing) {
+                    const glm::vec3 rgb = reader.vec3();
+                    entity.instancing->colorA = {rgb, reader.number()};
+                } else if (key == "instancingColorB" && entity.instancing) {
+                    const glm::vec3 rgb = reader.vec3();
+                    entity.instancing->colorB = {rgb, reader.number()};
+                } else if (key == "instancingSeed" && entity.instancing)
+                    entity.instancing->seed =
+                        static_cast<std::uint32_t>(std::max(reader.number(), 0.0f));
+                else if (key == "instancingCastShadow" && entity.instancing)
+                    entity.instancing->castShadow = reader.number() != 0.0f;
                 else {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line

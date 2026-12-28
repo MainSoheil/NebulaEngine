@@ -214,6 +214,22 @@ void Editor::setSoftBody(EntityId id,
     if (component) entity->mesh = physics::makeSoftBodyPreviewMesh(*component);
 }
 
+void Editor::setParticles(EntityId id, std::optional<ParticleComponent> component) {
+    if (!scene || refuseMutation("particle edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(component ? "Edit particles" : "Remove particles");
+    entity->particles = component;
+}
+
+void Editor::setInstancing(EntityId id, std::optional<InstancingComponent> component) {
+    if (!scene || refuseMutation("instancing edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(component ? "Edit instancing" : "Remove instancing");
+    entity->instancing = component;
+}
+
 void Editor::setPhysicsSettings(const physics::PhysicsSettings& settings) {
     if (!scene || refuseMutation("physics settings edit")) return;
     recordHistory("Edit physics settings");
