@@ -712,6 +712,11 @@ Scene makeGalaxyDemo(std::uint32_t particleCount) {
     core.material.albedo = {0.10f, 0.08f, 0.05f, 1.0f};
     core.material.emissive = {1.0f, 0.75f, 0.45f};
     core.material.emissiveIntensity = 6.0f;
+    // Emissive multiplies the emissive map; without one the fallback
+    // is black and the core would not glow at all.
+    core.material.emissiveMap = makeRadialTexture(
+        "Core Glow", 128, {1.0f, 0.9f, 0.7f, 1.0f}, {0.4f, 0.25f, 0.1f, 1.0f},
+        TextureColorSpace::Srgb);
     (void)scene.setParent(core.id, pivot.id);
 
     Entity& emitter = scene.create("Galaxy Emitter");
@@ -832,6 +837,31 @@ Scene makeInstancingDemo() {
     tower.transform.scale = {1.6f, 5.0f, 1.6f};
     tower.material.albedo = {0.75f, 0.72f, 0.68f, 1.0f};
     tower.material.roughness = 0.5f;
+    return scene;
+}
+
+// GPU N-body galaxy: 16384 bodies, all-pairs gravity in a compute
+// shader with shared-memory tiling, ping-pong state buffers. The disc
+// orbits a fixed central mass; mutual gravity makes spiral structure
+// emerge. Float32 visual scale -- the verified double-precision path
+// is the physics module's orbit demo (ADR 0008/0010).
+Scene makeNBodyDemo(std::uint32_t bodyCount) {
+    Scene scene = makeParticleBase("N-Body: Galaxy", false);
+    scene.camera.transform.position = {0.0f, 9.5f, 13.5f};
+    scene.camera.lookAt({0.0f, 0.0f, 0.0f});
+    Entity& core = scene.createPrimitive("Sphere", {0.0f, 0.0f, 0.0f});
+    core.name = "Central Mass";
+    core.transform.scale = {1.1f, 1.1f, 1.1f};
+    core.material.albedo = {0.10f, 0.08f, 0.05f, 1.0f};
+    core.material.emissive = {1.0f, 0.72f, 0.42f};
+    core.material.emissiveIntensity = 5.0f;
+    core.material.emissiveMap = makeRadialTexture(
+        "Core Glow", 128, {1.0f, 0.9f, 0.7f, 1.0f}, {0.4f, 0.25f, 0.1f, 1.0f},
+        TextureColorSpace::Srgb);
+    Entity& galaxy = scene.create("N-Body Galaxy");
+    NBodyComponent nbody;
+    nbody.bodyCount = bodyCount;
+    galaxy.nbody = nbody;
     return scene;
 }
 
@@ -1029,6 +1059,9 @@ public:
                       stats.instancedDrawCalls, stats.instancedInstances,
                       stats.streamedBytes / 1024, stats.dynamicUploads,
                       stats.dynamicUploadCpuMs);
+            if (stats.nbodySystems > 0)
+                log::info("Frame {} N-body: {} systems, {} bodies", frameCount_,
+                          stats.nbodySystems, stats.nbodyBodies);
         }
         if (!screenshotAtStart.empty() && app &&
             (screenshotAfterFrames <= 0 || frameCount_ >= screenshotAfterFrames)) {
@@ -1115,6 +1148,7 @@ int main(int argc, char** argv) {
         std::string physicsDemo;
         std::string particlesDemo;
         bool instancingDemo = false;
+        bool nbodyDemo = false;
         std::uint32_t particleCount = 120000;
         bool autoPlay = false;
         int screenshotAfter = 0;
@@ -1133,6 +1167,7 @@ int main(int argc, char** argv) {
         // --particles-demo D  fountain | galaxy | fireworks (GPU compute, M9)
         // --particles-count N  particle capacity for the demo (default 120000)
         // --instancing-demo  4096 instanced crates, one draw call (M9)
+        // --nbody-demo    GPU N-body galaxy (bodies via --particles-count)
         // --play          enter play mode immediately (physics runs)
         // --screenshot-after N  capture the screenshot on frame N
         for (int i = 1; i < argc; ++i) {
@@ -1143,6 +1178,10 @@ int main(int argc, char** argv) {
             }
             if (argument == "--instancing-demo") {
                 instancingDemo = true;
+                continue;
+            }
+            if (argument == "--nbody-demo") {
+                nbodyDemo = true;
                 continue;
             }
             const std::string_view value = i + 1 < argc ? argv[i + 1] : "";
@@ -1194,7 +1233,7 @@ int main(int argc, char** argv) {
                            "[--exposure X] [--tonemap aces|reinhard|none] "
                            "[--physics-demo orbit|figure-eight|fountain|pile|chain|cloth|soft|stack] "
                            "[--particles-demo fountain|galaxy|fireworks] [--particles-count N] "
-                           "[--instancing-demo] [--play] [--screenshot-after N]\n",
+                           "[--instancing-demo] [--nbody-demo] [--play] [--screenshot-after N]\n",
                            stderr);
                 return 1;
             }
@@ -1241,6 +1280,16 @@ int main(int argc, char** argv) {
                 log::info("Instancing demo: {} entities (4096 crates, 1 instanced "
                           "draw; H for stats)",
                           experiment.scene.size());
+            }
+            if (nbodyDemo) {
+                // --particles-count doubles as the body count here.
+                const std::uint32_t bodies =
+                    particleCount == 120000 ? 16384 : particleCount;
+                experiment.scene = makeNBodyDemo(bodies);
+                experiment.editor.scene = &experiment.scene;
+                log::info("N-body demo: {} entities, {} bodies (all-pairs GPU "
+                          "gravity; H for stats)",
+                          experiment.scene.size(), bodies);
             }
             if (!scenePath.empty()) {
                 experiment.scene = loadScene(scenePath);

@@ -8,6 +8,7 @@
 #include "nebula/physics/PhysicsScene.hpp"
 #include "nebula/renderer/Frustum.hpp"
 #include "nebula/renderer/Instancing.hpp"
+#include "nebula/renderer/NBody.hpp"
 #include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/RenderMath.hpp"
 #include "nebula/renderer/Texture.hpp"
@@ -2465,6 +2466,70 @@ void particleEditorUndo() {
     CHECK(editor.stop());
 }
 
+void nbodyConfigAndInitialState() {
+    NBodyComponent good;
+    CHECK(!good.validationError().has_value());
+    NBodyComponent bad;
+    bad.bodyCount = 0;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().bodyCount == 1);
+    bad = NBodyComponent{};
+    bad.substeps = 0;
+    CHECK(bad.validationError().has_value());
+    CHECK(bad.sanitized().substeps == 1);
+
+    NBodyComponent disc;
+    disc.bodyCount = 4096;
+    disc.discRadius = 7.0f;
+    disc.centralMass = 260.0f;
+    const std::vector<NBodyState> state = generateNBodyInitialState(disc);
+    CHECK(state.size() == 4096);
+    // Deterministic, inside the disc, orbiting tangentially at roughly
+    // circular speed around the central mass.
+    const std::vector<NBodyState> again = generateNBodyInitialState(disc);
+    bool identical = true;
+    for (std::size_t i = 0; i < state.size(); ++i)
+        identical = identical &&
+                    state[i].positionRadiusNorm == again[i].positionRadiusNorm &&
+                    state[i].velocityMass == again[i].velocityMass;
+    CHECK(identical);
+    for (const NBodyState& body : state) {
+        const glm::vec3 position{body.positionRadiusNorm};
+        const glm::vec3 velocity{body.velocityMass};
+        const float radius = glm::length(glm::vec2{position.x, position.z});
+        CHECK(radius <= disc.discRadius + 1e-4f);
+        CHECK(std::abs(position.y) <= disc.discThickness + 1e-4f);
+        CHECK(body.positionRadiusNorm.w >= 0.0f && body.positionRadiusNorm.w <= 1.0f);
+        CHECK(near(body.velocityMass.w, disc.bodyMass));
+        if (radius > 1.0f) {
+            // Tangential: velocity perpendicular to the radius vector
+            // (small vertical jitter allowed), speed near sqrt(GM/r).
+            const glm::vec3 radial = glm::normalize(glm::vec3{position.x, 0.0f, position.z});
+            const glm::vec3 planarVelocity{velocity.x, 0.0f, velocity.z};
+            CHECK(std::abs(glm::dot(radial, glm::normalize(planarVelocity))) < 0.05f);
+            const float circular = std::sqrt(disc.gravitationalConstant *
+                                             disc.centralMass / radius);
+            const float speed = glm::length(planarVelocity);
+            CHECK(speed > circular * 0.85f && speed < circular * 1.15f);
+        }
+    }
+    // Serialization round trip through a scene.
+    Scene scene;
+    Entity& galaxy = scene.create("Galaxy");
+    galaxy.nbody = disc;
+    Scene loaded = deserializeScene(serializeScene(scene));
+    const Entity* loadedGalaxy = loaded.findByName("Galaxy");
+    CHECK(loadedGalaxy && loadedGalaxy->nbody.has_value());
+    if (loadedGalaxy && loadedGalaxy->nbody) {
+        CHECK(loadedGalaxy->nbody->bodyCount == 4096);
+        CHECK(near(loadedGalaxy->nbody->centralMass, 260.0f, 0.1f));
+        CHECK(loadedGalaxy->nbody->seed == disc.seed);
+    }
+    FrameData frame;
+    loaded.buildFrame(frame, 1.0f, false);
+    CHECK(frame.nbodySystems.size() == 1);
+}
+
 int main() {
     transformBasics();
     cameraBasics();
@@ -2515,6 +2580,7 @@ int main() {
     instancingPacking();
     particleAndInstancingSerialization();
     particleEditorUndo();
+    nbodyConfigAndInitialState();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

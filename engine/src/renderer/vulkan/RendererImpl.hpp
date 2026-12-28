@@ -67,6 +67,7 @@
 #include "instanced.vert.spv.hpp"
 #include "mesh.frag.spv.hpp"
 #include "mesh.vert.spv.hpp"
+#include "nbody.comp.spv.hpp"
 #include "particles.comp.spv.hpp"
 #include "particles.frag.spv.hpp"
 #include "particles.vert.spv.hpp"
@@ -299,6 +300,40 @@ struct GpuParticleSystem {
     std::uint64_t lastSeenFrame = 0;
 };
 
+// Push constants for the N-body dispatch (nbody.comp Push block).
+struct NBodyPushConstants {
+    float dt = 0.0f;
+    std::uint32_t bodyCount = 0;
+    float gravitationalConstant = 1.0f;
+    float softeningSquared = 0.0f;
+    float centralMass = 0.0f;
+    float bodyMass = 0.0f;
+};
+static_assert(sizeof(NBodyPushConstants) == 24);
+
+// One GPU N-body system: two state buffers ping-ponged per substep
+// (read current, write other, swap), compute descriptor sets for both
+// directions and billboard render sets for both buffers. State layout
+// matches particles (32 bytes/body) so drawParticles' pipeline draws
+// bodies with no extra shader; see NBody.hpp.
+struct GpuNBodySystem {
+    std::array<GpuBuffer, 2> state;
+    std::array<vk::raii::DescriptorSet, 2> computeSets{nullptr, nullptr};
+    std::array<vk::raii::DescriptorSet, 2> renderSets{nullptr, nullptr};
+    std::uint32_t capacity = 0;
+    std::uint32_t seed = 0;
+    std::size_t current = 0; // buffer holding the latest state
+    std::uint64_t lastSeenFrame = 0;
+};
+
+struct PreparedNBody {
+    std::uint64_t id = 0;
+    NBodyComponent config;
+    glm::mat4 emitterWorld{1.0f};
+    bool culled = false;
+    float dtPerSubstep = 0.0f;
+};
+
 // A particle system prepared for this frame (prepareParticles ->
 // recordCompute/drawParticles). config is the sanitized authored copy.
 struct PreparedParticles {
@@ -306,6 +341,7 @@ struct PreparedParticles {
     ParticleComponent config;
     glm::mat4 emitterWorld{1.0f};
     bool culled = false; // simulate anyway, skip the draw
+    bool selected = false;
     std::uint32_t spawnBudget = 0;
     bool initialise = false;        // first frame: run the init dispatch
     std::uint32_t initialAlive = 0; // steady-state fill for the init dispatch
@@ -778,6 +814,53 @@ struct Renderer::Impl {
                 .poolSizeCount = 1,
                 .pPoolSizes = &particleRenderPoolSize});
 
+        // N-body compute layout: in/out storage buffers, parameters in
+        // push constants (no uniform buffer needed).
+        const std::array nbodyBindings{
+            vk::DescriptorSetLayoutBinding{
+                .binding = 0,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{
+                .binding = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        };
+        nbodyComputeLayout = vk::raii::DescriptorSetLayout(
+            context.device(),
+            vk::DescriptorSetLayoutCreateInfo{
+                .bindingCount = static_cast<std::uint32_t>(nbodyBindings.size()),
+                .pBindings = nbodyBindings.data()});
+        const vk::PushConstantRange nbodyPush{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = sizeof(NBodyPushConstants)};
+        nbodyPipelineLayout = vk::raii::PipelineLayout(
+            context.device(),
+            vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
+                                         .pSetLayouts = &*nbodyComputeLayout,
+                                         .pushConstantRangeCount = 1,
+                                         .pPushConstantRanges = &nbodyPush});
+        const vk::DescriptorPoolSize nbodyPoolSize{
+            .type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 128};
+        nbodyPool = vk::raii::DescriptorPool(
+            context.device(),
+            vk::DescriptorPoolCreateInfo{
+                .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+                .maxSets = 64,
+                .poolSizeCount = 1,
+                .pPoolSizes = &nbodyPoolSize});
+        // The N-body kernel's shared tile is a compile-time 256, so it
+        // needs a 256-invocation workgroup (particles adapt instead).
+        nbodySupported = computeSupported && invocationLimit >= 256;
+        if (computeSupported && !nbodySupported) {
+            log::warn("Renderer: maxComputeWorkGroupInvocations {} < 256; "
+                      "GPU N-body disabled (particles still available)",
+                      invocationLimit);
+        }
+
         if (!computeSupported) return;
         const auto computeModule = shaderModule(kParticlesCompSpv, sizeof(kParticlesCompSpv));
         const vk::SpecializationMapEntry workgroupEntry{
@@ -796,6 +879,17 @@ struct Renderer::Impl {
                     .pName = "main",
                     .pSpecializationInfo = &specialization},
                 .layout = *computePipelineLayout});
+        if (nbodySupported) {
+            const auto nbodyModule = shaderModule(kNBodyCompSpv, sizeof(kNBodyCompSpv));
+            nbodyComputePipeline = vk::raii::Pipeline(
+                context.device(), nullptr,
+                vk::ComputePipelineCreateInfo{
+                    .stage = vk::PipelineShaderStageCreateInfo{
+                        .stage = vk::ShaderStageFlagBits::eCompute,
+                        .module = *nbodyModule,
+                        .pName = "main"},
+                    .layout = *nbodyPipelineLayout});
+        }
     }
 
     void createSampler() {
@@ -1223,6 +1317,10 @@ struct Renderer::Impl {
             sizeof(kInstancedVertSpv), *instancedPipelineLayout);
         instancedTransparentPipeline = makePipeline(
             sceneFormat, vk::PrimitiveTopology::eTriangleList, vk::PolygonMode::eFill,
+            true, false, vk::CullModeFlagBits::eNone, kInstancedVertSpv,
+            sizeof(kInstancedVertSpv), *instancedPipelineLayout);
+        instancedLinePipeline = makePipeline(
+            sceneFormat, vk::PrimitiveTopology::eLineList, vk::PolygonMode::eFill,
             true, false, vk::CullModeFlagBits::eNone, kInstancedVertSpv,
             sizeof(kInstancedVertSpv), *instancedPipelineLayout);
         instancedWireframePipeline =
@@ -2027,6 +2125,11 @@ struct Renderer::Impl {
         stats.dynamicUploads = frameDynamicUploads;
         stats.dynamicUploadCpuMs = static_cast<float>(frameDynamicUploadMs);
         stats.particleSystems = static_cast<std::uint32_t>(preparedParticles.size());
+        stats.nbodySystems = static_cast<std::uint32_t>(preparedNBody.size());
+        for (const PreparedNBody& prepared : preparedNBody) {
+            const auto it = nbodySystems.find(prepared.id);
+            if (it != nbodySystems.end()) stats.nbodyBodies += it->second.capacity;
+        }
         for (const PreparedParticles& prepared : preparedParticles) {
             const auto it = particleSystems.find(prepared.id);
             if (it != particleSystems.end()) stats.particleCapacity += it->second.capacity;
@@ -2119,6 +2222,7 @@ struct Renderer::Impl {
         // particles behind glass still show through it -- the standard
         // unsorted-transparency compromise).
         drawParticles(commands);
+        drawNBody(commands);
         commands.endRendering();
 
         transition(commands, *frame.hdr.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -2356,6 +2460,94 @@ struct Renderer::Impl {
                     static_cast<std::uint32_t>(renderBarriers.size()),
                 .pBufferMemoryBarriers = renderBarriers.data()});
         }
+        // N-body substeps: ping-pong dispatches with a compute ->
+        // compute barrier between them (each substep reads the buffer
+        // the previous one wrote). The pre-barrier orders the previous
+        // frame's billboard reads and compute writes; the post-barrier
+        // makes the final state visible to this frame's billboards.
+        if (!preparedNBody.empty() && *nbodyComputePipeline) {
+            std::vector<vk::BufferMemoryBarrier2> barriers;
+            for (const PreparedNBody& prepared : preparedNBody) {
+                const GpuNBodySystem& system = nbodySystems.at(prepared.id);
+                for (const GpuBuffer& buffer : system.state) {
+                    barriers.push_back(vk::BufferMemoryBarrier2{
+                        .srcStageMask = Stage::eComputeShader | Stage::eVertexShader,
+                        .srcAccessMask = Access::eShaderWrite | Access::eShaderRead,
+                        .dstStageMask = Stage::eComputeShader,
+                        .dstAccessMask = Access::eShaderRead | Access::eShaderWrite,
+                        .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                        .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                        .buffer = *buffer.buffer,
+                        .offset = 0,
+                        .size = VK_WHOLE_SIZE});
+                }
+            }
+            commands.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size()),
+                .pBufferMemoryBarriers = barriers.data()});
+            commands.bindPipeline(vk::PipelineBindPoint::eCompute, *nbodyComputePipeline);
+            for (const PreparedNBody& prepared : preparedNBody) {
+                if (prepared.dtPerSubstep <= 0.0f) continue;
+                GpuNBodySystem& system = nbodySystems.at(prepared.id);
+                const NBodyPushConstants push{
+                    .dt = prepared.dtPerSubstep,
+                    .bodyCount = system.capacity,
+                    .gravitationalConstant = prepared.config.gravitationalConstant,
+                    .softeningSquared =
+                        prepared.config.softening * prepared.config.softening,
+                    .centralMass = prepared.config.centralMass,
+                    .bodyMass = prepared.config.bodyMass};
+                const std::uint32_t groups =
+                    particleWorkgroupCount(system.capacity, 256);
+                for (int substep = 0; substep < prepared.config.substeps; ++substep) {
+                    commands.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+                                                *nbodyPipelineLayout, 0,
+                                                *system.computeSets[system.current],
+                                                nullptr);
+                    commands.pushConstants<NBodyPushConstants>(
+                        *nbodyPipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, push);
+                    commands.dispatch(groups, 1, 1);
+                    system.current = 1 - system.current;
+                    if (substep + 1 < prepared.config.substeps) {
+                        std::array<vk::BufferMemoryBarrier2, 2> stepBarriers{};
+                        for (std::size_t i = 0; i < 2; ++i) {
+                            stepBarriers[i] = vk::BufferMemoryBarrier2{
+                                .srcStageMask = Stage::eComputeShader,
+                                .srcAccessMask = Access::eShaderWrite,
+                                .dstStageMask = Stage::eComputeShader,
+                                .dstAccessMask =
+                                    Access::eShaderRead | Access::eShaderWrite,
+                                .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                                .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                                .buffer = *system.state[i].buffer,
+                                .offset = 0,
+                                .size = VK_WHOLE_SIZE};
+                        }
+                        commands.pipelineBarrier2(vk::DependencyInfo{
+                            .bufferMemoryBarrierCount = 2,
+                            .pBufferMemoryBarriers = stepBarriers.data()});
+                    }
+                }
+            }
+            std::vector<vk::BufferMemoryBarrier2> renderBarriers;
+            for (const PreparedNBody& prepared : preparedNBody) {
+                const GpuNBodySystem& system = nbodySystems.at(prepared.id);
+                renderBarriers.push_back(vk::BufferMemoryBarrier2{
+                    .srcStageMask = Stage::eComputeShader,
+                    .srcAccessMask = Access::eShaderWrite,
+                    .dstStageMask = Stage::eVertexShader,
+                    .dstAccessMask = Access::eShaderRead,
+                    .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .buffer = *system.state[system.current].buffer,
+                    .offset = 0,
+                    .size = VK_WHOLE_SIZE});
+            }
+            commands.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount =
+                    static_cast<std::uint32_t>(renderBarriers.size()),
+                .pBufferMemoryBarriers = renderBarriers.data()});
+        }
         if (*frame.timestamps)
             commands.writeTimestamp2(Stage::eComputeShader, *frame.timestamps, 2);
     }
@@ -2375,7 +2567,7 @@ struct Renderer::Impl {
             const GpuMesh& gpu = gpuMesh(item.mesh);
             const bool lines = item.mesh->topology == Topology::LineList;
             const vk::raii::Pipeline& pipeline =
-                lines ? linePipeline
+                lines ? instancedLinePipeline
                 : data.wireframe && *instancedWireframePipeline
                     ? instancedWireframePipeline
                 : item.material.isTransparent() ? instancedTransparentPipeline
@@ -2443,12 +2635,42 @@ struct Renderer::Impl {
                 .endColor = prepared.config.endColor,
                 .sizeParams = {prepared.config.startSize, prepared.config.endSize,
                                std::bit_cast<float>(prepared.config.seed),
-                               0.0f}};
+                               prepared.selected ? 1.0f : 0.0f}};
             commands.pushConstants<ParticleRenderPush>(
                 *particlePipelineLayout, vk::ShaderStageFlagBits::eVertex, 0, push);
             commands.draw(6, system.capacity, 0, 0);
             ++stats.drawCalls;
             ++stats.particleDrawCalls;
+            stats.vertices += system.capacity * 6;
+            stats.triangles += system.capacity * 2;
+        }
+    }
+
+    // N-body bodies as additive billboards through the particle
+    // pipeline (shared state layout; colour by initial radius).
+    void drawNBody(const vk::raii::CommandBuffer& commands) {
+        for (const PreparedNBody& prepared : preparedNBody) {
+            if (prepared.culled) {
+                ++stats.culledItems;
+                continue;
+            }
+            const GpuNBodySystem& system = nbodySystems.at(prepared.id);
+            commands.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                                  *particleAdditivePipeline);
+            commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                        *particlePipelineLayout, 1,
+                                        *system.renderSets[system.current], nullptr);
+            const ParticleRenderPush push{
+                .model = prepared.emitterWorld,
+                .startColor = prepared.config.innerColor,
+                .endColor = prepared.config.outerColor,
+                .sizeParams = {prepared.config.particleSize,
+                               prepared.config.particleSize,
+                               std::bit_cast<float>(prepared.config.seed), 0.0f}};
+            commands.pushConstants<ParticleRenderPush>(
+                *particlePipelineLayout, vk::ShaderStageFlagBits::eVertex, 0, push);
+            commands.draw(6, system.capacity, 0, 0);
+            ++stats.drawCalls;
             stats.vertices += system.capacity * 6;
             stats.triangles += system.capacity * 2;
         }
@@ -2857,7 +3079,7 @@ struct Renderer::Impl {
         return &particleSystems.emplace(item.id, std::move(system)).first->second;
     }
 
-    void prepareParticles(Frame& frame, const Frustum& frustum, const FrameData& data) {
+    void prepareParticles(const Frustum& frustum, const FrameData& data) {
         if (!data.particleSystems.empty() && !computeSupported) {
             if (!warnedComputeDisabled) {
                 warnedComputeDisabled = true;
@@ -2926,7 +3148,6 @@ struct Renderer::Impl {
             params.flags = {config.seed, config.looping ? 1u : 0u,
                             config.collidePlane ? 1u : 0u, system->spawnSerial};
             std::memcpy(system->paramsMapped[frameIndex], &params, sizeof(params));
-            (void)frame; // slot identity comes from frameIndex
 
             PreparedParticles prepared;
             prepared.id = item.id;
@@ -2934,6 +3155,7 @@ struct Renderer::Impl {
             prepared.emitterWorld = item.emitterWorld;
             prepared.culled =
                 !frustum.intersectsSphere(item.boundsCenter, item.boundsRadius);
+            prepared.selected = item.selected;
             if (system->needsInit) {
                 prepared.initialise = true;
                 prepared.initialAlive = static_cast<std::uint32_t>(std::clamp(
@@ -2969,6 +3191,146 @@ struct Renderer::Impl {
         }
     }
 
+    GpuNBodySystem* ensureNBodySystem(const NBodyDrawItem& item,
+                                      const NBodyComponent& config) {
+        const std::uint32_t byStorage = static_cast<std::uint32_t>(
+            context.maxStorageBufferRange() / 32);
+        const std::uint64_t byWorkgroups =
+            static_cast<std::uint64_t>(context.maxComputeWorkGroupCountX()) * 256u;
+        const std::uint32_t capacity = std::max(
+            1u, std::min({config.bodyCount, byStorage,
+                          static_cast<std::uint32_t>(
+                              std::min<std::uint64_t>(byWorkgroups, 0xffffffffull))}));
+        const auto existing = nbodySystems.find(item.id);
+        if (existing != nbodySystems.end() && existing->second.seed == config.seed &&
+            existing->second.capacity == capacity) {
+            return &existing->second;
+        }
+        if (existing != nbodySystems.end()) {
+            retiredNBodySystems.push_back({std::move(existing->second), 1});
+            nbodySystems.erase(existing);
+        }
+        GpuNBodySystem system;
+        system.capacity = capacity;
+        system.seed = config.seed;
+        // Initial conditions on the CPU, uploaded once. The radius
+        // fraction is remapped into [0.15, 0.8] and velocityMass.w set
+        // to 1 so the shared billboard shader reads age/lifetime
+        // sensibly (colour gradient without end fading); body mass is
+        // uniform and travels in push constants instead.
+        NBodyComponent initialConfig = config;
+        initialConfig.bodyCount = capacity;
+        std::vector<NBodyState> initial = generateNBodyInitialState(initialConfig);
+        for (NBodyState& body : initial) {
+            body.positionRadiusNorm.w = 0.15f + 0.65f * body.positionRadiusNorm.w;
+            body.velocityMass.w = 1.0f;
+        }
+        system.state[0] = upload(initial.data(), initial.size() * sizeof(NBodyState),
+                                 vk::BufferUsageFlagBits::eStorageBuffer);
+        system.state[1] = createBuffer(
+            context, static_cast<vk::DeviceSize>(capacity) * sizeof(NBodyState),
+            vk::BufferUsageFlagBits::eStorageBuffer,
+            vk::MemoryPropertyFlagBits::eDeviceLocal);
+        try {
+            for (std::size_t direction = 0; direction < 2; ++direction) {
+                auto sets = vk::raii::DescriptorSets(
+                    context.device(),
+                    vk::DescriptorSetAllocateInfo{.descriptorPool = *nbodyPool,
+                                                  .descriptorSetCount = 1,
+                                                  .pSetLayouts = &*nbodyComputeLayout});
+                system.computeSets[direction] = std::move(sets.front());
+                const std::array bufferInfos{
+                    vk::DescriptorBufferInfo{
+                        .buffer = *system.state[direction].buffer,
+                        .offset = 0,
+                        .range = VK_WHOLE_SIZE},
+                    vk::DescriptorBufferInfo{
+                        .buffer = *system.state[1 - direction].buffer,
+                        .offset = 0,
+                        .range = VK_WHOLE_SIZE},
+                };
+                std::array<vk::WriteDescriptorSet, 2> writes{};
+                for (std::uint32_t binding = 0; binding < 2; ++binding) {
+                    writes[binding] = {.dstSet = *system.computeSets[direction],
+                                       .dstBinding = binding,
+                                       .descriptorCount = 1,
+                                       .descriptorType =
+                                           vk::DescriptorType::eStorageBuffer,
+                                       .pBufferInfo = &bufferInfos[binding]};
+                }
+                context.device().updateDescriptorSets(writes, nullptr);
+                auto renderSets = vk::raii::DescriptorSets(
+                    context.device(),
+                    vk::DescriptorSetAllocateInfo{.descriptorPool = *particleRenderPool,
+                                                  .descriptorSetCount = 1,
+                                                  .pSetLayouts = &*particleRenderLayout});
+                system.renderSets[direction] = std::move(renderSets.front());
+                const vk::DescriptorBufferInfo renderInfo{
+                    .buffer = *system.state[direction].buffer,
+                    .offset = 0,
+                    .range = VK_WHOLE_SIZE};
+                context.device().updateDescriptorSets(
+                    vk::WriteDescriptorSet{.dstSet = *system.renderSets[direction],
+                                           .dstBinding = 0,
+                                           .descriptorCount = 1,
+                                           .descriptorType =
+                                               vk::DescriptorType::eStorageBuffer,
+                                           .pBufferInfo = &renderInfo},
+                    nullptr);
+            }
+        } catch (const vk::OutOfPoolMemoryError&) {
+            log::error("Renderer: N-body descriptor pool exhausted; skipping system {}",
+                       item.id);
+            return nullptr;
+        }
+        if (capacity < config.bodyCount) {
+            log::warn("Renderer: N-body system {} body count clamped {} -> {} by "
+                      "device limits",
+                      item.id, config.bodyCount, capacity);
+        }
+        log::info("Renderer: N-body system {} created, {} bodies ({} KiB x2 state)",
+                  item.id, capacity, capacity * 32 / 1024);
+        return &nbodySystems.emplace(item.id, std::move(system)).first->second;
+    }
+
+    void prepareNBody(const Frustum& frustum, const FrameData& data) {
+        if (!data.nbodySystems.empty() && !nbodySupported) {
+            if (!warnedNBodyDisabled) {
+                warnedNBodyDisabled = true;
+                log::warn("Renderer: {} N-body system(s) requested but compute "
+                          "support is insufficient; N-body disabled",
+                          data.nbodySystems.size());
+            }
+            return;
+        }
+        const float dt = std::isfinite(data.deltaTime)
+                             ? std::clamp(data.deltaTime, 0.0f, 0.05f)
+                             : 0.0f;
+        for (const NBodyDrawItem& item : data.nbodySystems) {
+            const NBodyComponent config = item.config.sanitized();
+            GpuNBodySystem* system = ensureNBodySystem(item, config);
+            if (!system) continue;
+            system->lastSeenFrame = frameCounter;
+            PreparedNBody prepared;
+            prepared.id = item.id;
+            prepared.config = config;
+            prepared.emitterWorld = item.emitterWorld;
+            prepared.culled =
+                !frustum.intersectsSphere(item.boundsCenter, item.boundsRadius);
+            prepared.dtPerSubstep =
+                dt * config.timeScale / static_cast<float>(config.substeps);
+            preparedNBody.push_back(prepared);
+        }
+        for (auto it = nbodySystems.begin(); it != nbodySystems.end();) {
+            if (frameCounter - it->second.lastSeenFrame > 600) {
+                retiredNBodySystems.push_back({std::move(it->second), 1});
+                it = nbodySystems.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     // Upload new meshes/textures and prepare M9 work before recording;
     // synchronous uploads submit their own work and must never happen
     // mid-recording. Called after the current slot's fence wait.
@@ -2984,10 +3346,14 @@ struct Renderer::Impl {
         std::erase_if(retiredParticleSystems, [](RetiredParticles& retired) {
             return --retired.framesLeft <= 0;
         });
+        std::erase_if(retiredNBodySystems, [](RetiredNBody& retired) {
+            return --retired.framesLeft <= 0;
+        });
         ++frameCounter;
         pendingStreamCopies.clear();
         preparedInstanced.clear();
         preparedParticles.clear();
+        preparedNBody.clear();
         frameStreamedBytes = 0;
         frameDynamicUploads = 0;
         frameDynamicUploadMs = 0.0;
@@ -3008,7 +3374,8 @@ struct Renderer::Impl {
             (void)materialSet(item.material);
             prepareInstancedItem(frame, frustum, item);
         }
-        prepareParticles(frame, frustum, data);
+        prepareParticles(frustum, data);
+        prepareNBody(frustum, data);
     }
 
     // --- GPU timestamp queries ---------------------------------------------
@@ -3369,6 +3736,7 @@ struct Renderer::Impl {
     vk::raii::Pipeline instancedDoubleSidedPipeline{nullptr};
     vk::raii::Pipeline instancedTransparentPipeline{nullptr};
     vk::raii::Pipeline instancedWireframePipeline{nullptr};
+    vk::raii::Pipeline instancedLinePipeline{nullptr};
     vk::raii::Pipeline shadowInstancedPipeline{nullptr};
     std::unordered_map<std::uint64_t, GpuParticleSystem> particleSystems;
     struct RetiredParticles {
@@ -3389,6 +3757,19 @@ struct Renderer::Impl {
     std::uint64_t frameCounter = 0;
     bool warnedComputeDisabled = false;
     bool warnedInstanceClamp = false;
+    bool warnedNBodyDisabled = false;
+    bool nbodySupported = false;
+    vk::raii::DescriptorSetLayout nbodyComputeLayout{nullptr};
+    vk::raii::DescriptorPool nbodyPool{nullptr};
+    vk::raii::PipelineLayout nbodyPipelineLayout{nullptr};
+    vk::raii::Pipeline nbodyComputePipeline{nullptr};
+    std::unordered_map<std::uint64_t, GpuNBodySystem> nbodySystems;
+    struct RetiredNBody {
+        GpuNBodySystem system;
+        int framesLeft = 1;
+    };
+    std::vector<RetiredNBody> retiredNBodySystems;
+    std::vector<PreparedNBody> preparedNBody;
     // The one directional shadow map (shared across frame slots; see
     // createShadowMap) and this frame's plan for it, decided in
     // writeUniform and consumed by recordShadowPass.

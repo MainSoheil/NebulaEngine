@@ -63,6 +63,8 @@ struct RenderStats {
     std::uint32_t particleSystems = 0;    // systems simulated this frame
     std::uint32_t particleCapacity = 0;   // total GPU particle slots
     std::uint32_t particleDrawCalls = 0;
+    std::uint32_t nbodySystems = 0; // GPU N-body systems simulated
+    std::uint32_t nbodyBodies = 0;  // total bodies across them
     std::uint32_t instancedDrawCalls = 0; // one per instanced item drawn
     std::uint32_t instancedInstances = 0; // instances across those draws
     // Streaming dynamic-buffer uploads (M9): bytes copied into the

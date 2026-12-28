@@ -114,6 +114,7 @@ public:
     // system; changing the seed or growing maxParticles resets it.
     void setParticles(EntityId id, std::optional<ParticleComponent> component);
     void setInstancing(EntityId id, std::optional<InstancingComponent> component);
+    void setNBody(EntityId id, std::optional<NBodyComponent> component);
     // Step the runtime physics world by one fixed dt and write transforms
     // into the runtime scene. Front-ends call this from fixedUpdate while
     // playing (and once per single-step while paused). No-op in edit mode.

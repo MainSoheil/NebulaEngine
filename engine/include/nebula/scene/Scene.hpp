@@ -4,6 +4,7 @@
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/FrameData.hpp"
 #include "nebula/renderer/Instancing.hpp"
+#include "nebula/renderer/NBody.hpp"
 #include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/Light.hpp"
 #include "nebula/renderer/Material.hpp"
@@ -55,6 +56,9 @@ struct Entity {
     // once per generated instance instead of once. Replaces the single
     // draw for this entity.
     std::optional<InstancingComponent> instancing;
+    // Authored GPU N-body system (M9 stretch): a disc of bodies
+    // orbiting the entity origin, simulated in a compute shader.
+    std::optional<NBodyComponent> nbody;
     bool visible = true;
     bool editorOnly = false; // grid/axes helpers: hidden in play mode
     // glTF import reference, for scene serialization: instead of writing

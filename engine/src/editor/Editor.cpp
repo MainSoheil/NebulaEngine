@@ -230,6 +230,14 @@ void Editor::setInstancing(EntityId id, std::optional<InstancingComponent> compo
     entity->instancing = component;
 }
 
+void Editor::setNBody(EntityId id, std::optional<NBodyComponent> component) {
+    if (!scene || refuseMutation("n-body edit")) return;
+    Entity* entity = scene->find(id);
+    if (!entity) return;
+    recordHistory(component ? "Edit N-body" : "Remove N-body");
+    entity->nbody = component;
+}
+
 void Editor::setPhysicsSettings(const physics::PhysicsSettings& settings) {
     if (!scene || refuseMutation("physics settings edit")) return;
     recordHistory("Edit physics settings");

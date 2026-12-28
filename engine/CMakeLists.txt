@@ -9,6 +9,7 @@ nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/particles.vert" kParticles
 nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/particles.frag" kParticlesFragSpv)
 nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/instanced.vert" kInstancedVertSpv)
 nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/shadow-instanced.vert" kShadowInstancedVertSpv)
+nebula_add_shader("${CMAKE_SOURCE_DIR}/assets/shaders/nbody.comp" kNBodyCompSpv)
 
 add_library(nebula_engine STATIC
     src/assets/ModelImporter.cpp
@@ -24,6 +25,7 @@ add_library(nebula_engine STATIC
     src/platform/sdl/Window.cpp
     src/renderer/Frustum.cpp
     src/renderer/Instancing.cpp
+    src/renderer/NBody.cpp
     src/renderer/Particles.cpp
     src/renderer/Mesh.cpp
     src/renderer/Texture.cpp

@@ -170,6 +170,16 @@ void Scene::buildFrame(FrameData& frame, float aspect, bool editorMode, EntityId
             item.selected = entity.id == selected;
             frame.particleSystems.push_back(item);
         }
+        if (entity.nbody) {
+            NBodyDrawItem item;
+            item.id = entity.id;
+            item.config = *entity.nbody;
+            item.emitterWorld = entityWorld;
+            item.boundsCenter = glm::vec3{entityWorld[3]};
+            item.boundsRadius = entity.nbody->discRadius * 1.6f + 1.0f;
+            item.selected = entity.id == selected;
+            frame.nbodySystems.push_back(item);
+        }
         if (entity.light && frame.lights.size() < FrameData::kMaxLights) {
             Light light = *entity.light;
             light.position = glm::vec3{world[entity.id][3]};

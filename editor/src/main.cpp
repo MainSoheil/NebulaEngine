@@ -1873,6 +1873,13 @@ private:
             mutate(component);
             editor_.setInstancing(id, component);
         };
+        auto applyNBody = [&](auto&& mutate) {
+            const Entity* entity = scene_.find(id);
+            if (!entity || !entity->nbody) return;
+            NBodyComponent component = *entity->nbody;
+            mutate(component);
+            editor_.setNBody(id, component);
+        };
         auto applyLight = [&](auto&& mutate) {
             const Entity* entity = scene_.find(id);
             if (!entity || !entity->light) return;
@@ -3099,6 +3106,99 @@ private:
             }
         }
 
+        if (ImGui::CollapsingHeader("N-Body (GPU)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (display->nbody) {
+                const NBodyComponent& nb = *display->nbody;
+                ImGui::TextDisabled(
+                    "All-pairs gravity in a compute shader (float32, "
+                    "visual scale). Changing seed or body count resets.");
+                if (const auto error = nb.validationError())
+                    ImGui::TextColored(ImVec4{0.98f, 0.55f, 0.35f, 1.0f},
+                                       "Invalid: %s (renderer clamps)", error->c_str());
+                dragIntField("Bodies", static_cast<int>(nb.bodyCount), 100.0f, 1,
+                             262144, "Edit N-Body Count", [&](int value) {
+                                 applyNBody([&](NBodyComponent& c) {
+                                     c.bodyCount =
+                                         static_cast<std::uint32_t>(std::max(value, 1));
+                                 });
+                             });
+                dragFloatField("Central Mass", nb.centralMass, 1.0f, 0.0f, 100000.0f,
+                               "Edit N-Body Central Mass", [&](float value) {
+                                   applyNBody([&](NBodyComponent& c) {
+                                       c.centralMass = value;
+                                   });
+                               });
+                dragFloatField("Body Mass", nb.bodyMass, 0.001f, 0.0f, 10.0f,
+                               "Edit N-Body Body Mass", [&](float value) {
+                                   applyNBody([&](NBodyComponent& c) {
+                                       c.bodyMass = value;
+                                   });
+                               });
+                dragFloatField("Softening (m)", nb.softening, 0.005f, 0.0f, 5.0f,
+                               "Edit N-Body Softening", [&](float value) {
+                                   applyNBody([&](NBodyComponent& c) {
+                                       c.softening = value;
+                                   });
+                               });
+                dragFloatField("Disc Radius (m)", nb.discRadius, 0.05f, 0.1f, 100.0f,
+                               "Edit N-Body Disc", [&](float value) {
+                                   applyNBody([&](NBodyComponent& c) {
+                                       c.discRadius = value;
+                                   });
+                               });
+                dragFloatField("Time Scale", nb.timeScale, 0.02f, 0.0f, 20.0f,
+                               "Edit N-Body Time Scale", [&](float value) {
+                                   applyNBody([&](NBodyComponent& c) {
+                                       c.timeScale = value;
+                                   });
+                               });
+                dragIntField("Substeps", nb.substeps, 0.1f, 1, 64,
+                             "Edit N-Body Substeps", [&](int value) {
+                                 applyNBody([&](NBodyComponent& c) {
+                                     c.substeps = value;
+                                 });
+                             });
+                dragFloatField("Body Size (m)", nb.particleSize, 0.002f, 0.001f, 2.0f,
+                               "Edit N-Body Size", [&](float value) {
+                                   applyNBody([&](NBodyComponent& c) {
+                                       c.particleSize = value;
+                                   });
+                               });
+                color4Field("Inner Colour", nb.innerColor, "Edit N-Body Inner Colour",
+                            [&](glm::vec4 value) {
+                                applyNBody([&](NBodyComponent& c) {
+                                    c.innerColor = value;
+                                });
+                            });
+                color4Field("Outer Colour", nb.outerColor, "Edit N-Body Outer Colour",
+                            [&](glm::vec4 value) {
+                                applyNBody([&](NBodyComponent& c) {
+                                    c.outerColor = value;
+                                });
+                            });
+                dragIntField("Seed##NBody", static_cast<int>(nb.seed), 1.0f, 0,
+                             1000000, "Edit N-Body Seed", [&](int value) {
+                                 applyNBody([&](NBodyComponent& c) {
+                                     c.seed = static_cast<std::uint32_t>(
+                                         std::max(value, 0));
+                                 });
+                             });
+                if (ImGui::SmallButton("Remove N-Body")) {
+                    instantEdit("Remove N-Body",
+                                [&] { editor_.setNBody(id, std::nullopt); });
+                    setStatus(std::format("Removed N-body from '{}'", display->name));
+                }
+            } else {
+                ImGui::TextDisabled("No GPU N-body system. A disc of bodies "
+                                    "orbits the entity origin under mutual "
+                                    "gravity, simulated in a compute shader.");
+                if (ImGui::SmallButton("Add N-Body (16384 bodies)"))
+                    instantEdit("Add N-Body", [&] {
+                        editor_.setNBody(id, NBodyComponent{});
+                    });
+            }
+        }
+
         ImGui::EndDisabled();
         ImGui::End();
     }
@@ -3771,6 +3871,9 @@ private:
         } else {
             ImGui::TextDisabled("Compute unavailable: GPU particles disabled");
         }
+        if (stats.nbodySystems > 0)
+            ImGui::Text("N-body: %u systems, %u bodies", stats.nbodySystems,
+                        stats.nbodyBodies);
         ImGui::Text("Instanced: %u draws, %u instances", stats.instancedDrawCalls,
                     stats.instancedInstances);
         ImGui::Text("Streamed uploads: %llu KiB in %u uploads (%.3f ms CPU)",

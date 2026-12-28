@@ -1,0 +1,96 @@
+#version 450
+// GPU N-body gravity (M9 stretch): all-pairs softened gravity with
+// shared-memory tiling, the classic compute kernel. Each workgroup
+// cooperatively loads a tile of 256 bodies into shared memory, then
+// every invocation accumulates forces from the tile before the next
+// tile loads. That turns N^2 global-memory reads into N^2/256: the
+// tile is read from fast on-chip memory 256 times.
+//
+// State ping-pongs between two buffers (read A, write B, swap): an
+// invocation must never read another body's half-updated position, so
+// in-place integration is not an option. The integrator is
+// semi-implicit (symplectic) Euler -- velocity first, then position
+// with the new velocity -- one dispatch per substep. Leapfrog KDK
+// would need a second force evaluation per step (two dispatches with
+// a barrier, or stored accelerations); at demo time steps symplectic
+// Euler is stable and its energy error oscillates rather than
+// growing secularly. The double-precision CPU physics module remains
+// the verified path for measurement (ADR 0008/0010); this is float32
+// visual scale.
+//
+// Body layout matches the particle state buffer (32 bytes) so the
+// billboard renderer is shared: posRadius.w is the initial radius
+// fraction (colour), velLife.w is 1.0 (the billboard shader's
+// "lifetime"). Body mass is uniform and arrives via push constants,
+// which is also why the tile only needs positions.
+
+// Fixed 256: the shared tile size is a compile-time constant. The
+// renderer checks maxComputeWorkGroupInvocations >= 256 before
+// enabling N-body (particles adapt via specialization instead).
+layout(local_size_x = 256) in;
+
+struct Body {
+    vec4 posRadius; // xyz position (entity-local), w radius fraction
+    vec4 velLife;   // xyz velocity, w = 1 (billboard lifetime)
+};
+
+layout(set = 0, binding = 0) readonly buffer BodiesIn {
+    Body bodiesIn[];
+};
+layout(set = 0, binding = 1) buffer BodiesOut {
+    Body bodiesOut[];
+};
+
+layout(push_constant) uniform Push {
+    float dt;
+    uint bodyCount;
+    float gravitationalConstant;
+    float softeningSquared;
+    float centralMass; // fixed mass at the local origin
+    float bodyMass;    // uniform per-body mass
+} push;
+
+shared vec3 tilePositions[256];
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    // Out-of-range invocations still take part in tile loading and
+    // barriers (every invocation in the workgroup must reach them),
+    // they just do not integrate a body.
+    bool isActive = index < push.bodyCount;
+    Body body = isActive ? bodiesIn[index] : Body(vec4(0.0), vec4(0.0));
+    vec3 position = body.posRadius.xyz;
+
+    vec3 acceleration = vec3(0.0);
+    // Fixed central mass at the origin.
+    {
+        vec3 d = -position;
+        float dist2 = dot(d, d);
+        acceleration += push.gravitationalConstant * push.centralMass * d /
+                        pow(dist2 + push.softeningSquared, 1.5);
+    }
+    const float gm = push.gravitationalConstant * push.bodyMass;
+    for (uint tileStart = 0; tileStart < push.bodyCount; tileStart += 256u) {
+        uint tileIndex = tileStart + gl_LocalInvocationID.x;
+        tilePositions[gl_LocalInvocationID.x] =
+            tileIndex < push.bodyCount ? bodiesIn[tileIndex].posRadius.xyz
+                                       : vec3(0.0);
+        barrier();
+        if (isActive) {
+            uint tileCount = min(256u, push.bodyCount - tileStart);
+            for (uint j = 0; j < tileCount; ++j) {
+                vec3 d = tilePositions[j] - position;
+                float dist2 = dot(d, d);
+                // Self-interaction: d = 0 gives exactly zero force
+                // with softening, so no branch is needed.
+                acceleration += gm * d / pow(dist2 + push.softeningSquared, 1.5);
+            }
+        }
+        barrier();
+    }
+
+    if (!isActive) return;
+    body.velLife.xyz += acceleration * push.dt;
+    body.posRadius.xyz += body.velLife.xyz * push.dt;
+    bodiesOut[index] = body;
+}

@@ -486,6 +486,20 @@ std::string serializeScene(const Scene& scene) {
                 in.colorA.b, in.colorA.a, in.colorB.r, in.colorB.g, in.colorB.b,
                 in.colorB.a, in.seed, in.castShadow ? 1 : 0);
         }
+        if (entity.nbody) {
+            const NBodyComponent& nb = *entity.nbody;
+            out << std::format(
+                " nbody {} {:.6g} nbodySoftening {:.6g} nbodyDisc {:.6g} {:.6g} "
+                "nbodyCentralMass {:.6g} nbodyBodyMass {:.6g} nbodyTimeScale {:.6g} "
+                "nbodySubsteps {} nbodySize {:.6g} nbodyInnerColor {:.6g} {:.6g} "
+                "{:.6g} {:.6g} nbodyOuterColor {:.6g} {:.6g} {:.6g} {:.6g} "
+                "nbodySeed {}",
+                nb.bodyCount, nb.gravitationalConstant, nb.softening, nb.discRadius,
+                nb.discThickness, nb.centralMass, nb.bodyMass, nb.timeScale,
+                nb.substeps, nb.particleSize, nb.innerColor.r, nb.innerColor.g,
+                nb.innerColor.b, nb.innerColor.a, nb.outerColor.r, nb.outerColor.g,
+                nb.outerColor.b, nb.outerColor.a, nb.seed);
+        }
         out << '\n';
     }
     return out.str();
@@ -994,6 +1008,36 @@ Scene deserializeScene(const std::string& text) {
                         static_cast<std::uint32_t>(std::max(reader.number(), 0.0f));
                 else if (key == "instancingCastShadow" && entity.instancing)
                     entity.instancing->castShadow = reader.number() != 0.0f;
+                else if (key == "nbody") {
+                    NBodyComponent nbody;
+                    nbody.bodyCount =
+                        static_cast<std::uint32_t>(std::max(reader.number(), 0.0f));
+                    nbody.gravitationalConstant = reader.number();
+                    entity.nbody = nbody;
+                } else if (key == "nbodySoftening" && entity.nbody)
+                    entity.nbody->softening = reader.number();
+                else if (key == "nbodyDisc" && entity.nbody) {
+                    entity.nbody->discRadius = reader.number();
+                    entity.nbody->discThickness = reader.number();
+                } else if (key == "nbodyCentralMass" && entity.nbody)
+                    entity.nbody->centralMass = reader.number();
+                else if (key == "nbodyBodyMass" && entity.nbody)
+                    entity.nbody->bodyMass = reader.number();
+                else if (key == "nbodyTimeScale" && entity.nbody)
+                    entity.nbody->timeScale = reader.number();
+                else if (key == "nbodySubsteps" && entity.nbody)
+                    entity.nbody->substeps = static_cast<int>(reader.number());
+                else if (key == "nbodySize" && entity.nbody)
+                    entity.nbody->particleSize = reader.number();
+                else if (key == "nbodyInnerColor" && entity.nbody) {
+                    const glm::vec3 rgb = reader.vec3();
+                    entity.nbody->innerColor = {rgb, reader.number()};
+                } else if (key == "nbodyOuterColor" && entity.nbody) {
+                    const glm::vec3 rgb = reader.vec3();
+                    entity.nbody->outerColor = {rgb, reader.number()};
+                } else if (key == "nbodySeed" && entity.nbody)
+                    entity.nbody->seed =
+                        static_cast<std::uint32_t>(std::max(reader.number(), 0.0f));
                 else {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line

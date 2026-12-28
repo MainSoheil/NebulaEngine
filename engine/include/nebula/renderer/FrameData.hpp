@@ -3,6 +3,7 @@
 #include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Instancing.hpp"
 #include "nebula/renderer/Light.hpp"
+#include "nebula/renderer/NBody.hpp"
 #include "nebula/renderer/Particles.hpp"
 #include "nebula/renderer/Material.hpp"
 #include "nebula/renderer/Mesh.hpp"
@@ -54,6 +55,19 @@ struct InstancedDrawItem {
     bool selected = false;
 };
 
+// One GPU N-body system (M9 stretch). Same identity rule as
+// ParticleDrawItem: id keys the renderer's ping-pong state buffers,
+// changing config.seed or bodyCount resets. Simulation is in
+// entity-local space around the origin; emitterWorld places it.
+struct NBodyDrawItem {
+    std::uint64_t id = 0;
+    NBodyComponent config;
+    glm::mat4 emitterWorld{1.0f};
+    glm::vec3 boundsCenter{0.0f};
+    float boundsRadius = 10.0f;
+    bool selected = false;
+};
+
 // Everything the renderer needs to draw one frame, with no Vulkan types.
 struct FrameData {
     glm::vec4 clearColor{0.01f, 0.01f, 0.02f, 1.0f}; // linear RGB
@@ -72,6 +86,7 @@ struct FrameData {
     std::vector<DrawItem> items;
     std::vector<InstancedDrawItem> instancedItems;
     std::vector<ParticleDrawItem> particleSystems;
+    std::vector<NBodyDrawItem> nbodySystems;
     std::vector<Light> lights; // renderer uses at most kMaxLights
     bool wireframe = false;    // debug view: draw triangles as lines
     // Simulation clock for GPU particles: seconds since the previous
@@ -87,6 +102,7 @@ struct FrameData {
         items.clear();
         instancedItems.clear();
         particleSystems.clear();
+        nbodySystems.clear();
         lights.clear();
     }
 };
