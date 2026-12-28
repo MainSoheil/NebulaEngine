@@ -43,6 +43,12 @@ struct MeshData {
     explicit MeshData(std::string meshName);
     [[nodiscard]] std::uint64_t id() const { return id_; }
     [[nodiscard]] std::uint64_t version() const { return version_; }
+    // Mark the vertices as changed. A version bump with unchanged
+    // vertex/index counts is the dynamic-mesh contract (cloth/soft
+    // bodies): the renderer streams the new vertices through its
+    // per-frame ring buffer instead of reallocating. Changing the
+    // counts (or the index contents) takes the synchronous re-upload
+    // path with deferred retirement of the old buffers.
     void touch() { ++version_; }
     // Deep copy with a fresh id, so the renderer's GPU cache never confuses
     // the clone with the original (used by edit/play scene snapshots).

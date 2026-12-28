@@ -40,6 +40,22 @@ public:
     [[nodiscard]] bool timestampSupported() const {
         return timestampValidBits_ > 0 && timestampPeriod_ > 0.0f;
     }
+    // Compute capability (M9), queried from the queue family and device
+    // limits -- never assumed from the API version. A graphics queue
+    // family is required by the Vulkan spec to support compute, but the
+    // renderer checks anyway and disables GPU particles gracefully if
+    // the bit is somehow absent. The limits size workgroup dispatches
+    // and clamp particle capacity.
+    [[nodiscard]] bool computeSupported() const { return computeSupported_; }
+    [[nodiscard]] std::uint32_t maxComputeWorkGroupInvocations() const {
+        return maxComputeWorkGroupInvocations_;
+    }
+    [[nodiscard]] std::uint32_t maxComputeWorkGroupCountX() const {
+        return maxComputeWorkGroupCountX_;
+    }
+    [[nodiscard]] std::uint64_t maxStorageBufferRange() const {
+        return maxStorageBufferRange_;
+    }
 
 private:
     void createInstance(bool validation, std::atomic<std::uint32_t>* validationErrors);
@@ -60,6 +76,10 @@ private:
     bool dynamicRenderingExtension_ = false;
     std::uint32_t timestampValidBits_ = 0;
     float timestampPeriod_ = 0.0f;
+    bool computeSupported_ = false;
+    std::uint32_t maxComputeWorkGroupInvocations_ = 0;
+    std::uint32_t maxComputeWorkGroupCountX_ = 0;
+    std::uint64_t maxStorageBufferRange_ = 0;
 };
 
 } // namespace nebula

@@ -11,18 +11,46 @@
 // Renderer.cpp): there is exactly one renderer, and splitting declarations
 // from definitions would add a second file to keep in sync for no gain.
 //
-// Frame flow (M5), identical for the sandbox swapchain and the editor's
-// offscreen viewport because both go through recordScene():
-//   shadow pass (depth-only, first directional castShadow light)
-//   -> HDR scene pass (analytic sky, then meshes; RGBA16F target per
-//      frame slot, or an LDR target in the final format as fallback)
+// Frame flow (M5 + M9), identical for the sandbox swapchain and the
+// editor's offscreen viewport because both go through recordScene():
+//   streaming copies (dynamic-mesh vertices ring -> device buffer)
+//   -> compute dispatches (GPU particle simulation, one per system)
+//   -> shadow pass (depth-only, first directional castShadow light;
+//      instanced casters included, one draw per field)
+//   -> HDR scene pass (analytic sky, meshes, instanced fields,
+//      particle billboards; RGBA16F target per frame slot, or an LDR
+//      target in the final format as fallback)
 //   -> tone-map pass (fullscreen triangle into the swapchain/viewport
 //      image; linear values, hardware sRGB-encodes on write)
 //   -> caller: present / screenshot / ImGui.
 // Descriptors: set 0 = per-frame (uniform + shadow map + HDR target),
-// set 1 = per-material six maps. No MSAA yet: the clean shape is a
-// multisampled HDR+depth pair resolving into the HDR target, deferred to
-// keep this milestone's sync surface small.
+// set 1 = per-material six maps, set 2 = per-instance storage buffer
+// (instanced draws only). Particle rendering uses its own layout
+// (set 0 = frame, set 1 = particle storage buffer) and compute its
+// own again (particles + spawn counter + params). No MSAA yet: the
+// clean shape is a multisampled HDR+depth pair resolving into the HDR
+// target, deferred to keep the sync surface small.
+//
+// Synchronization reasoning for M9 (no validation layer on the Linux
+// dev box, so this is written down where the barriers are recorded):
+// everything runs on one queue, submissions execute in order, but
+// pipeline stages of consecutive submissions may overlap, so every
+// cross-frame hazard gets an explicit barrier in recordScene:
+//  - particle buffer: previous frame's vertex reads and compute writes
+//    -> this frame's compute read/write; then compute write -> this
+//    frame's vertex read. The spawn counter additionally orders the
+//    previous atomic writes -> this frame's vkCmdFillBuffer zeroing ->
+//    this frame's atomic claims.
+//  - dynamic-mesh vertex buffers: previous vertex-input reads and
+//    transfer writes -> this frame's transfer copy write -> this
+//    frame's vertex-input reads (shadow pass first).
+//  - host-written ring/params memory (coherent): one global barrier
+//    host-write -> transfer/compute/vertex reads before any of it is
+//    consumed. Coherent memory still needs the execution dependency.
+// Resources replaced while frames are in flight (particle systems on
+// seed/capacity change, dynamic meshes on resize) are retired and
+// destroyed one prepareUploads() later, after both frame slots' fences
+// have been waited on -- the M8 mechanism, reused.
 
 #include "nebula/core/Log.hpp"
 #include "nebula/platform/Window.hpp"
@@ -36,8 +64,13 @@
 // SPIR-V compiled from assets/shaders by CMake and embedded as byte arrays,
 // so the executable never depends on finding shader files at runtime.
 #include "fullscreen.vert.spv.hpp"
+#include "instanced.vert.spv.hpp"
 #include "mesh.frag.spv.hpp"
 #include "mesh.vert.spv.hpp"
+#include "particles.comp.spv.hpp"
+#include "particles.frag.spv.hpp"
+#include "particles.vert.spv.hpp"
+#include "shadow-instanced.vert.spv.hpp"
 #include "shadow.vert.spv.hpp"
 #include "sky.frag.spv.hpp"
 #include "tonemap.frag.spv.hpp"
@@ -45,6 +78,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -205,6 +240,96 @@ struct GpuTexture {
     std::size_t bytes = 0; // approximate, including the mip chain
 };
 
+// Particle compute parameters, mirrored by the Params block in
+// particles.comp (std140, every member 16-byte aligned). The CPU
+// resolves authored local-space values into simulation space each
+// frame (see prepareParticles), so the shader needs no entity data.
+struct ParticleParams {
+    glm::mat4 emitterBasis{1.0f};   // rotation columns, local axes in sim space
+    glm::vec4 emitterPosition{0.0f};
+    glm::vec4 emitterDirection{0.0f, 1.0f, 0.0f, 0.0f}; // xyz normalised, w speed
+    glm::vec4 boxExtents{0.0f};
+    glm::vec4 gravityDrag{0.0f};    // xyz gravity, w drag
+    glm::vec4 attractor{0.0f};      // xyz centre, w strength
+    glm::vec4 repulsor{0.0f};       // xyz centre, w strength
+    glm::vec4 sphere{0.0f};         // xyz centre, w radius
+    glm::vec4 lifeParams{0.0f};     // lifetime, lifetimeJitter, speedJitter, cone rad
+    glm::vec4 collideParams{0.0f};  // planeHeight, restitution, bounceFriction, shape
+    std::array<std::uint32_t, 4> flags{}; // seed, looping, collidePlane, serialBase
+};
+static_assert(sizeof(ParticleParams) == 224);
+
+// Push constants for the compute dispatch (particles.comp Push block).
+struct ParticlePushConstants {
+    float dt = 0.0f;
+    std::uint32_t spawnBudget = 0;
+    std::uint32_t particleCount = 0;
+    std::uint32_t mode = 0; // 0 integrate, 1 initialise
+};
+static_assert(sizeof(ParticlePushConstants) == 16);
+
+// Push constants for particle billboards (particles.vert Push block).
+struct ParticleRenderPush {
+    glm::mat4 model{1.0f};
+    glm::vec4 startColor{1.0f};
+    glm::vec4 endColor{1.0f};
+    glm::vec4 sizeParams{0.0f}; // startSize, endSize, seed bits, selected
+};
+static_assert(sizeof(ParticleRenderPush) == 112);
+
+// One GPU particle system: the simulation state buffer (32 bytes per
+// particle: posAge + velLife), the atomic spawn counter, and per
+// frame-slot parameter uniforms + compute descriptor sets (the CPU
+// rewrites params each frame, so each slot needs its own copy -- the
+// other slot's frame may still be reading its params on the GPU).
+// The render descriptor set is shared: it only points at the state
+// buffer, which both slots read (ordered by barriers, see above).
+struct GpuParticleSystem {
+    GpuBuffer particles;
+    GpuBuffer counter;
+    std::array<GpuBuffer, kFramesInFlight> params;
+    std::array<void*, kFramesInFlight> paramsMapped{nullptr, nullptr};
+    std::array<vk::raii::DescriptorSet, kFramesInFlight> computeSets{nullptr, nullptr};
+    vk::raii::DescriptorSet renderSet{nullptr};
+    std::uint32_t capacity = 0;
+    std::uint32_t seed = 0;
+    double spawnAccumulator = 0.0; // fractional emission remainder
+    std::uint32_t spawnSerial = 0; // total respawn claims issued
+    bool needsInit = true;
+    std::uint64_t lastSeenFrame = 0;
+};
+
+// A particle system prepared for this frame (prepareParticles ->
+// recordCompute/drawParticles). config is the sanitized authored copy.
+struct PreparedParticles {
+    std::uint64_t id = 0;
+    ParticleComponent config;
+    glm::mat4 emitterWorld{1.0f};
+    bool culled = false; // simulate anyway, skip the draw
+    std::uint32_t spawnBudget = 0;
+    bool initialise = false;        // first frame: run the init dispatch
+    std::uint32_t initialAlive = 0; // steady-state fill for the init dispatch
+};
+
+// An instanced item prepared for this frame: instance data already
+// streamed into the frame slot's ring buffer, descriptor set pointing
+// at that suballocation. item points into the FrameData, which outlives
+// the frame recording.
+struct PreparedInstanced {
+    const InstancedDrawItem* item = nullptr;
+    vk::DescriptorSet instanceSet{nullptr};
+    std::uint32_t instanceCount = 0; // may be clamped to the storage range
+    bool culled = false; // camera-culled: no scene draw, may still cast shadow
+};
+
+// One ring -> device-local copy to record at the start of the frame
+// (dynamic-mesh vertex streaming).
+struct PendingStreamCopy {
+    vk::DeviceSize srcOffset = 0;
+    vk::Buffer dst{nullptr};
+    vk::DeviceSize size = 0;
+};
+
 // Resources the CPU must not touch until the GPU has finished that frame.
 struct Frame {
     vk::raii::CommandPool pool{nullptr};
@@ -229,11 +354,27 @@ struct Frame {
     vk::Extent2D hdrExtent{0, 0};
     vk::Format hdrFormat = vk::Format::eUndefined;
     vk::ImageLayout hdrLayout = vk::ImageLayout::eUndefined;
-    // Two timestamps (frame start/end) for GPU frame time. Null when the
-    // queue family cannot timestamp. One pool per frame slot, so reading
-    // results never races the frame still using the other slot.
+    // Four timestamps: frame start, compute start, compute end, frame
+    // end (M9 added the compute pair). Null when the queue family
+    // cannot timestamp. One pool per frame slot, so reading results
+    // never races the frame still using the other slot.
     vk::raii::QueryPool timestamps{nullptr};
     bool timestampsWritten = false; // results exist to read back
+    // Streaming upload ring (M9): host-visible coherent buffer the CPU
+    // writes dynamic-mesh vertices and instance data into each frame,
+    // suballocated linearly and reset when the slot is reused (its
+    // fence has signalled, so the GPU is done reading the old data).
+    // Grows on demand; growth destroys the old buffer, which is safe
+    // for the same fence reason. streamOffset is the write cursor.
+    GpuBuffer stream;
+    void* streamMapped = nullptr;
+    std::size_t streamCapacity = 0;
+    std::size_t streamOffset = 0;
+    // Descriptor sets for this frame's instanced draws, allocated in
+    // prepareUploads and freed wholesale by resetting the pool when
+    // the slot is reused. Per-slot because the sets point into this
+    // slot's ring buffer.
+    vk::raii::DescriptorPool instancePool{nullptr};
 };
 
 } // namespace renderer_detail
@@ -251,6 +392,7 @@ struct Renderer::Impl {
         chooseHdrFormat();
         chooseShadowFormat();
         createDescriptorLayout();
+        createComputeResources();
         createSampler();
         createPostSamplers();
         createFallbackTextures();
@@ -273,8 +415,17 @@ struct Renderer::Impl {
             if (context.timestampSupported()) {
                 frame.timestamps = vk::raii::QueryPool(
                     device, vk::QueryPoolCreateInfo{.queryType = vk::QueryType::eTimestamp,
-                                                    .queryCount = 2});
+                                                    .queryCount = 4});
             }
+            // 256 instanced draws per frame is far beyond Nebula's
+            // scale; exhaustion logs and skips the item (see
+            // prepareInstanced).
+            const vk::DescriptorPoolSize instancePoolSize{
+                .type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 256};
+            frame.instancePool = vk::raii::DescriptorPool(
+                device, vk::DescriptorPoolCreateInfo{.maxSets = 256,
+                                                     .poolSizeCount = 1,
+                                                     .pPoolSizes = &instancePoolSize});
             frame.uniform = createBuffer(context, sizeof(FrameUniform),
                                          vk::BufferUsageFlagBits::eUniformBuffer,
                                          vk::MemoryPropertyFlagBits::eHostVisible |
@@ -307,11 +458,14 @@ struct Renderer::Impl {
             bindShadowDescriptor(fallbackWhiteView());
         }
         createPipelines(vk::Format::eB8G8R8A8Srgb); // rebuilt if the real format differs
-        log::info("Renderer: HDR {} (scene format {}), shadows {} (depth format {})",
+        log::info("Renderer: HDR {} (scene format {}), shadows {} (depth format {}), "
+                  "compute {} (particle workgroup {})",
                   hdrEnabled ? "on" : "off (LDR fallback)",
                   static_cast<int>(sceneFormat),
                   shadowFormat != vk::Format::eUndefined ? "on" : "off",
-                  static_cast<int>(shadowFormat));
+                  static_cast<int>(shadowFormat),
+                  computeSupported ? "on" : "off (particles disabled)",
+                  particleWorkgroupSize);
     }
 
     // HDR scene target format (M5). RGBA16F needs colour-attachment,
@@ -494,6 +648,156 @@ struct Renderer::Impl {
                                          .pPushConstantRanges = &pushRange});
     }
 
+    // Compute + particle + instancing layouts and the compute pipeline
+    // (M9). Capability is queried, not assumed: a graphics queue must
+    // support compute per spec, but if the bit is absent (or the
+    // workgroup limit is below the spec minimum) particle systems are
+    // disabled with a log line and everything else renders normally.
+    // That graceful disable is the documented fallback; a CPU particle
+    // simulation was rejected because silently changing performance
+    // characteristics by orders of magnitude is worse than an honest
+    // "particles off on this device".
+    void createComputeResources() {
+        const std::uint32_t invocationLimit = context.maxComputeWorkGroupInvocations();
+        computeSupported = context.computeSupported() && invocationLimit >= 32 &&
+                           context.maxComputeWorkGroupCountX() > 0 &&
+                           context.maxStorageBufferRange() >= 32 * 1024;
+        // 256 is a good occupancy/overhead balance on desktop GPUs;
+        // clamp to the queried limit via specialization constant so
+        // the same SPIR-V adapts (particles.comp local_size_x_id).
+        particleWorkgroupSize = std::min(256u, std::max(invocationLimit, 1u));
+        if (!computeSupported) {
+            log::warn("Renderer: compute unavailable on this device/queue; "
+                      "GPU particle systems are disabled");
+        }
+
+        const std::array computeBindings{
+            vk::DescriptorSetLayoutBinding{
+                .binding = 0,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{
+                .binding = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute},
+            vk::DescriptorSetLayoutBinding{
+                .binding = 2,
+                .descriptorType = vk::DescriptorType::eUniformBuffer,
+                .descriptorCount = 1,
+                .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        };
+        computeLayout = vk::raii::DescriptorSetLayout(
+            context.device(),
+            vk::DescriptorSetLayoutCreateInfo{
+                .bindingCount = static_cast<std::uint32_t>(computeBindings.size()),
+                .pBindings = computeBindings.data()});
+        const vk::DescriptorSetLayoutBinding particleRenderBinding{
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eVertex};
+        particleRenderLayout = vk::raii::DescriptorSetLayout(
+            context.device(),
+            vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1,
+                                             .pBindings = &particleRenderBinding});
+        const vk::DescriptorSetLayoutBinding instanceBinding{
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eStorageBuffer,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eVertex};
+        instanceLayout = vk::raii::DescriptorSetLayout(
+            context.device(),
+            vk::DescriptorSetLayoutCreateInfo{.bindingCount = 1,
+                                             .pBindings = &instanceBinding});
+
+        const vk::PushConstantRange computePush{
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+            .offset = 0,
+            .size = sizeof(ParticlePushConstants)};
+        computePipelineLayout = vk::raii::PipelineLayout(
+            context.device(),
+            vk::PipelineLayoutCreateInfo{.setLayoutCount = 1,
+                                         .pSetLayouts = &*computeLayout,
+                                         .pushConstantRangeCount = 1,
+                                         .pPushConstantRanges = &computePush});
+        const std::array particleSetLayouts{*descriptorLayout, *particleRenderLayout};
+        const vk::PushConstantRange particlePush{
+            .stageFlags = vk::ShaderStageFlagBits::eVertex,
+            .offset = 0,
+            .size = sizeof(ParticleRenderPush)};
+        particlePipelineLayout = vk::raii::PipelineLayout(
+            context.device(),
+            vk::PipelineLayoutCreateInfo{
+                .setLayoutCount = static_cast<std::uint32_t>(particleSetLayouts.size()),
+                .pSetLayouts = particleSetLayouts.data(),
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &particlePush});
+        // Instanced draws keep set 1 = material maps (mesh.frag is
+        // reused unchanged) and add set 2 = instances (instanced.vert).
+        const std::array instancedSetLayouts{*descriptorLayout, *materialLayout,
+                                             *instanceLayout};
+        const vk::PushConstantRange instancedPush{
+            .stageFlags = vk::ShaderStageFlagBits::eVertex |
+                          vk::ShaderStageFlagBits::eFragment,
+            .offset = 0,
+            .size = sizeof(PushConstants)};
+        instancedPipelineLayout = vk::raii::PipelineLayout(
+            context.device(),
+            vk::PipelineLayoutCreateInfo{
+                .setLayoutCount = static_cast<std::uint32_t>(instancedSetLayouts.size()),
+                .pSetLayouts = instancedSetLayouts.data(),
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &instancedPush});
+
+        // Pools for particle-system descriptor sets. Systems are
+        // created/destroyed as scenes change, hence eFreeDescriptorSet.
+        // 64 systems is far beyond Nebula's scale; exhaustion logs and
+        // skips the system (prepareParticles).
+        const std::array computePoolSizes{
+            vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageBuffer,
+                                   .descriptorCount = 128 * 2},
+            vk::DescriptorPoolSize{.type = vk::DescriptorType::eUniformBuffer,
+                                   .descriptorCount = 128},
+        };
+        computePool = vk::raii::DescriptorPool(
+            context.device(),
+            vk::DescriptorPoolCreateInfo{
+                .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+                .maxSets = 128,
+                .poolSizeCount = static_cast<std::uint32_t>(computePoolSizes.size()),
+                .pPoolSizes = computePoolSizes.data()});
+        const vk::DescriptorPoolSize particleRenderPoolSize{
+            .type = vk::DescriptorType::eStorageBuffer, .descriptorCount = 64};
+        particleRenderPool = vk::raii::DescriptorPool(
+            context.device(),
+            vk::DescriptorPoolCreateInfo{
+                .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+                .maxSets = 64,
+                .poolSizeCount = 1,
+                .pPoolSizes = &particleRenderPoolSize});
+
+        if (!computeSupported) return;
+        const auto computeModule = shaderModule(kParticlesCompSpv, sizeof(kParticlesCompSpv));
+        const vk::SpecializationMapEntry workgroupEntry{
+            .constantID = 0, .offset = 0, .size = sizeof(std::uint32_t)};
+        const vk::SpecializationInfo specialization{
+            .mapEntryCount = 1,
+            .pMapEntries = &workgroupEntry,
+            .dataSize = sizeof(particleWorkgroupSize),
+            .pData = &particleWorkgroupSize};
+        particleComputePipeline = vk::raii::Pipeline(
+            context.device(), nullptr,
+            vk::ComputePipelineCreateInfo{
+                .stage = vk::PipelineShaderStageCreateInfo{
+                    .stage = vk::ShaderStageFlagBits::eCompute,
+                    .module = *computeModule,
+                    .pName = "main",
+                    .pSpecializationInfo = &specialization},
+                .layout = *computePipelineLayout});
+    }
+
     void createSampler() {
         // One shared sampler: trilinear filtering, Repeat wrapping (tiling
         // textures), anisotropy when the GPU offers it. Per-texture sampler
@@ -573,8 +877,11 @@ struct Renderer::Impl {
 
     vk::raii::Pipeline makePipeline(vk::Format colorFormat, vk::PrimitiveTopology topology,
                                             vk::PolygonMode polygonMode, bool blend,
-                                            bool depthWrite, vk::CullModeFlags cull) {
-        const auto vertexModule = shaderModule(kMeshVertSpv, sizeof(kMeshVertSpv));
+                                            bool depthWrite, vk::CullModeFlags cull,
+                                            const std::uint32_t* vertexCode = kMeshVertSpv,
+                                            std::size_t vertexBytes = sizeof(kMeshVertSpv),
+                                            vk::PipelineLayout layout = nullptr) {
+        const auto vertexModule = shaderModule(vertexCode, vertexBytes);
         const auto fragmentModule = shaderModule(kMeshFragSpv, sizeof(kMeshFragSpv));
         const std::array stages{
             vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
@@ -656,7 +963,76 @@ struct Renderer::Impl {
                 .pDepthStencilState = &depth,
                 .pColorBlendState = &blending,
                 .pDynamicState = &dynamic,
-                .layout = *pipelineLayout});
+                .layout = layout ? layout : *pipelineLayout});
+    }
+
+    // Particle billboard pipeline (M9): no vertex input (corners from
+    // gl_VertexIndex, particles from the storage buffer), depth-tested
+    // against opaque geometry but never writing depth, blended into
+    // the HDR target. Additive for glow, alpha for smoke; both are
+    // unsorted (see ParticleBlendMode).
+    vk::raii::Pipeline makeParticlePipeline(vk::Format colorFormat, bool additive) {
+        const auto vertexModule = shaderModule(kParticlesVertSpv, sizeof(kParticlesVertSpv));
+        const auto fragmentModule =
+            shaderModule(kParticlesFragSpv, sizeof(kParticlesFragSpv));
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
+                                              .module = *vertexModule,
+                                              .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
+                                              .module = *fragmentModule,
+                                              .pName = "main"}};
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{};
+        const vk::PipelineInputAssemblyStateCreateInfo assembly{
+            .topology = vk::PrimitiveTopology::eTriangleList};
+        const vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1,
+                                                                .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo rasterizer{
+            .polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eNone,
+            .frontFace = vk::FrontFace::eCounterClockwise,
+            .lineWidth = 1.0f};
+        const vk::PipelineMultisampleStateCreateInfo multisample{};
+        const vk::PipelineDepthStencilStateCreateInfo depth{
+            .depthTestEnable = vk::True,
+            .depthWriteEnable = vk::False,
+            .depthCompareOp = vk::CompareOp::eLess};
+        const vk::PipelineColorBlendAttachmentState blendAttachment{
+            .blendEnable = vk::True,
+            .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha,
+            .dstColorBlendFactor =
+                additive ? vk::BlendFactor::eOne : vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd,
+            .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor =
+                additive ? vk::BlendFactor::eOne : vk::BlendFactor::eOneMinusSrcAlpha,
+            .alphaBlendOp = vk::BlendOp::eAdd,
+            .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                              vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+        const vk::PipelineColorBlendStateCreateInfo blending{
+            .attachmentCount = 1, .pAttachments = &blendAttachment};
+        const std::array dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{
+            .dynamicStateCount = static_cast<std::uint32_t>(dynamicStates.size()),
+            .pDynamicStates = dynamicStates.data()};
+        const vk::PipelineRenderingCreateInfo rendering{.colorAttachmentCount = 1,
+                                                        .pColorAttachmentFormats = &colorFormat,
+                                                        .depthAttachmentFormat = depthFormat};
+        return vk::raii::Pipeline(
+            context.device(), nullptr,
+            vk::GraphicsPipelineCreateInfo{
+                .pNext = &rendering,
+                .stageCount = static_cast<std::uint32_t>(stages.size()),
+                .pStages = stages.data(),
+                .pVertexInputState = &vertexInput,
+                .pInputAssemblyState = &assembly,
+                .pViewportState = &viewportState,
+                .pRasterizationState = &rasterizer,
+                .pMultisampleState = &multisample,
+                .pDepthStencilState = &depth,
+                .pColorBlendState = &blending,
+                .pDynamicState = &dynamic,
+                .layout = *particlePipelineLayout});
     }
 
     // Fullscreen-triangle pipeline (sky, tone mapping): no vertex input,
@@ -730,8 +1106,11 @@ struct Renderer::Impl {
     // light angle is known. Blend casters are excluded by the draw list
     // and Mask casters render solid (see castsShadow), which is why no
     // fragment shader is needed here yet.
-    vk::raii::Pipeline makeShadowPipeline() {
-        const auto vertexModule = shaderModule(kShadowVertSpv, sizeof(kShadowVertSpv));
+    vk::raii::Pipeline makeShadowPipeline(
+        const std::uint32_t* vertexCode = kShadowVertSpv,
+        std::size_t vertexBytes = sizeof(kShadowVertSpv),
+        vk::PipelineLayout layout = nullptr) {
+        const auto vertexModule = shaderModule(vertexCode, vertexBytes);
         const vk::PipelineShaderStageCreateInfo stage{
             .stage = vk::ShaderStageFlagBits::eVertex, .module = *vertexModule, .pName = "main"};
         const vk::VertexInputBindingDescription binding{
@@ -781,7 +1160,7 @@ struct Renderer::Impl {
                 .pDepthStencilState = &depth,
                 .pColorBlendState = &blending,
                 .pDynamicState = &dynamic,
-                .layout = *pipelineLayout});
+                .layout = layout ? layout : *pipelineLayout});
     }
 
     // colorFormat is the FINAL target format (swapchain / editor viewport,
@@ -827,6 +1206,38 @@ struct Renderer::Impl {
         shadowPipeline = shadowFormat != vk::Format::eUndefined
                              ? makeShadowPipeline()
                              : vk::raii::Pipeline{nullptr};
+        // M9 pipelines. Particle billboards render into the HDR scene
+        // target like meshes (sceneFormat), so they tone-map with the
+        // rest of the frame in both the sandbox and the editor
+        // viewport. Instanced variants reuse mesh.frag with
+        // instanced.vert and the three-set layout.
+        particleAdditivePipeline = makeParticlePipeline(sceneFormat, true);
+        particleAlphaPipeline = makeParticlePipeline(sceneFormat, false);
+        instancedOpaquePipeline = makePipeline(
+            sceneFormat, vk::PrimitiveTopology::eTriangleList, vk::PolygonMode::eFill,
+            false, true, vk::CullModeFlagBits::eBack, kInstancedVertSpv,
+            sizeof(kInstancedVertSpv), *instancedPipelineLayout);
+        instancedDoubleSidedPipeline = makePipeline(
+            sceneFormat, vk::PrimitiveTopology::eTriangleList, vk::PolygonMode::eFill,
+            false, true, vk::CullModeFlagBits::eNone, kInstancedVertSpv,
+            sizeof(kInstancedVertSpv), *instancedPipelineLayout);
+        instancedTransparentPipeline = makePipeline(
+            sceneFormat, vk::PrimitiveTopology::eTriangleList, vk::PolygonMode::eFill,
+            true, false, vk::CullModeFlagBits::eNone, kInstancedVertSpv,
+            sizeof(kInstancedVertSpv), *instancedPipelineLayout);
+        instancedWireframePipeline =
+            context.fillModeNonSolid()
+                ? makePipeline(sceneFormat, vk::PrimitiveTopology::eTriangleList,
+                               vk::PolygonMode::eLine, false, true,
+                               vk::CullModeFlagBits::eNone, kInstancedVertSpv,
+                               sizeof(kInstancedVertSpv), *instancedPipelineLayout)
+                : vk::raii::Pipeline{nullptr};
+        shadowInstancedPipeline =
+            shadowFormat != vk::Format::eUndefined
+                ? makeShadowPipeline(kShadowInstancedVertSpv,
+                                     sizeof(kShadowInstancedVertSpv),
+                                     *instancedPipelineLayout)
+                : vk::raii::Pipeline{nullptr};
     }
 
     // Run a one-off command buffer to completion. Only for uploads and setup,
@@ -873,7 +1284,8 @@ struct Renderer::Impl {
     const GpuMesh& gpuMesh(const MeshPtr& mesh) {
         const auto it = meshCache.find(mesh->id());
         if (it != meshCache.end() && it->second.version == mesh->version()) return it->second;
-        if (it != meshCache.end()) {
+        const bool replacingExisting = it != meshCache.end();
+        if (replacingExisting) {
             // Dynamic meshes (M8 cloth/soft bodies) bump their version
             // every simulated frame, so replacing buffers must not stall
             // the pipeline: retire the old buffers instead of waitIdle.
@@ -890,12 +1302,25 @@ struct Renderer::Impl {
         gpu.version = mesh->version();
         gpu.vertexCount = static_cast<std::uint32_t>(mesh->vertices.size());
         gpu.indexCount = static_cast<std::uint32_t>(mesh->indices.size());
+        // A version bump that reaches here (count changed, or the ring
+        // could not fit it) pays the synchronous staging upload: submit
+        // + fence wait per mesh. Time it into the same accumulator the
+        // streaming path uses, so stats.dynamicUploadCpuMs compares
+        // the two paths honestly.
+        const bool replacing = replacingExisting;
+        const auto uploadStart = std::chrono::steady_clock::now();
         gpu.vertices = upload(mesh->vertices.data(), mesh->vertices.size() * sizeof(Vertex),
                               vk::BufferUsageFlagBits::eVertexBuffer);
         if (!mesh->indices.empty()) {
             gpu.indices = upload(mesh->indices.data(),
                                  mesh->indices.size() * sizeof(std::uint32_t),
                                  vk::BufferUsageFlagBits::eIndexBuffer);
+        }
+        if (replacing) {
+            frameDynamicUploadMs += std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - uploadStart)
+                                        .count();
+            ++frameDynamicUploads;
         }
         log::debug("Renderer: uploaded mesh '{}' ({} vertices, {} indices)", mesh->name,
                    gpu.vertexCount, gpu.indexCount);
@@ -1345,6 +1770,18 @@ struct Renderer::Impl {
             }
             anyBounds = true;
         }
+        // Instanced fields contribute their bounds sphere (per-instance
+        // bounds would need the instance list walked on the CPU; the
+        // sphere is the same one frustum culling uses).
+        for (const InstancedDrawItem& item : data.instancedItems) {
+            if (!item.castShadow || !item.mesh || item.mesh->vertices.empty() ||
+                item.material.isTransparent() || item.material.unlit) {
+                continue;
+            }
+            boundsMin = glm::min(boundsMin, item.boundsCenter - glm::vec3{item.boundsRadius});
+            boundsMax = glm::max(boundsMax, item.boundsCenter + glm::vec3{item.boundsRadius});
+            anyBounds = true;
+        }
         if (!anyBounds) {
             boundsMin = {-5.0f, -5.0f, -5.0f};
             boundsMax = {5.0f, 5.0f, 5.0f};
@@ -1506,6 +1943,42 @@ struct Renderer::Impl {
             ++stats.shadowDrawCalls;
             stats.shadowTriangles += static_cast<std::uint32_t>(item.mesh->triangleCount());
         }
+        // Instanced casters: one draw per field, same depth-only
+        // pipeline shape with the instance storage buffer at set 2.
+        // Camera-culled fields still cast (prepared.culled is ignored
+        // here): a field outside the frustum can throw a shadow in.
+        if (*shadowInstancedPipeline) {
+            for (const PreparedInstanced& prepared : preparedInstanced) {
+                const InstancedDrawItem& item = *prepared.item;
+                if (!item.castShadow || item.material.isTransparent() ||
+                    item.material.unlit ||
+                    item.mesh->topology != Topology::TriangleList) {
+                    continue;
+                }
+                const GpuMesh& gpu = gpuMesh(item.mesh);
+                commands.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                                      *shadowInstancedPipeline);
+                const std::array sets{materialSet(item.material), prepared.instanceSet};
+                commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                            *instancedPipelineLayout, 1, sets, nullptr);
+                const PushConstants push{.model = glm::mat4{1.0f}};
+                commands.pushConstants<PushConstants>(
+                    *instancedPipelineLayout,
+                    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+                    0, push);
+                commands.bindVertexBuffers(0, *gpu.vertices.buffer, vk::DeviceSize{0});
+                if (gpu.indexCount > 0) {
+                    commands.bindIndexBuffer(*gpu.indices.buffer, 0,
+                                             vk::IndexType::eUint32);
+                    commands.drawIndexed(gpu.indexCount, prepared.instanceCount, 0, 0, 0);
+                } else {
+                    commands.draw(gpu.vertexCount, prepared.instanceCount, 0, 0);
+                }
+                ++stats.shadowDrawCalls;
+                stats.shadowTriangles += static_cast<std::uint32_t>(item.mesh->triangleCount()) *
+                                         prepared.instanceCount;
+            }
+        }
         commands.endRendering();
         transition(commands, *shadowMap.image, vk::ImageLayout::eDepthAttachmentOptimal,
                    vk::ImageLayout::eShaderReadOnlyOptimal, Stage::eLateFragmentTests,
@@ -1547,7 +2020,20 @@ struct Renderer::Impl {
 
         stats = {};
         stats.hdrEnabled = hdrEnabled;
+        stats.computeSupported = computeSupported;
+        stats.gpuComputeTimeAvailable = computeTimeMeasured;
+        stats.gpuComputeMs = gpuComputeMs;
+        stats.streamedBytes = frameStreamedBytes;
+        stats.dynamicUploads = frameDynamicUploads;
+        stats.dynamicUploadCpuMs = static_cast<float>(frameDynamicUploadMs);
+        stats.particleSystems = static_cast<std::uint32_t>(preparedParticles.size());
+        for (const PreparedParticles& prepared : preparedParticles) {
+            const auto it = particleSystems.find(prepared.id);
+            if (it != particleSystems.end()) stats.particleCapacity += it->second.capacity;
+        }
         ensureHdrTarget(frame, extent);
+        recordStreamCopies(frame);
+        recordCompute(frame);
         recordShadowPass(frame, data);
 
         // --- HDR scene pass -------------------------------------------------
@@ -1627,6 +2113,12 @@ struct Renderer::Impl {
                                                  .maxDepth = 1.0f});
         }
         drawItems(commands, data, extent);
+        // Particles last inside the HDR pass: additive glow accumulates
+        // over opaque and transparent geometry alike, depth-tested
+        // against both (transparent geometry does not write depth, so
+        // particles behind glass still show through it -- the standard
+        // unsorted-transparency compromise).
+        drawParticles(commands);
         commands.endRendering();
 
         transition(commands, *frame.hdr.image, vk::ImageLayout::eColorAttachmentOptimal,
@@ -1668,6 +2160,298 @@ struct Renderer::Impl {
         commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *tonemapPipeline);
         commands.draw(3, 1, 0, 0);
         commands.endRendering();
+    }
+
+    // Record the dynamic-mesh streaming copies (ring -> device-local
+    // vertex buffers) with their barriers. See the synchronization
+    // notes at the top of this file.
+    void recordStreamCopies(Frame& frame) {
+        using Stage = vk::PipelineStageFlagBits2;
+        using Access = vk::AccessFlagBits2;
+        if (pendingStreamCopies.empty()) return;
+        const auto& commands = frame.commands;
+        // Before: previous vertex-input reads (shadow + scene) and the
+        // previous transfer write of each destination must finish
+        // before this copy overwrites it; host ring writes must be
+        // visible to the transfer read.
+        std::vector<vk::BufferMemoryBarrier2> barriers;
+        barriers.reserve(pendingStreamCopies.size());
+        for (const PendingStreamCopy& copy : pendingStreamCopies) {
+            barriers.push_back(vk::BufferMemoryBarrier2{
+                .srcStageMask = Stage::eVertexInput | Stage::eTransfer,
+                .srcAccessMask = Access::eVertexAttributeRead | Access::eTransferWrite,
+                .dstStageMask = Stage::eTransfer,
+                .dstAccessMask = Access::eTransferWrite,
+                .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                .buffer = copy.dst,
+                .offset = 0,
+                .size = VK_WHOLE_SIZE});
+        }
+        const vk::MemoryBarrier2 hostBarrier{
+            .srcStageMask = Stage::eHost,
+            .srcAccessMask = Access::eHostWrite,
+            .dstStageMask = Stage::eTransfer,
+            .dstAccessMask = Access::eTransferRead};
+        commands.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &hostBarrier,
+            .bufferMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size()),
+            .pBufferMemoryBarriers = barriers.data()});
+        for (const PendingStreamCopy& copy : pendingStreamCopies) {
+            commands.copyBuffer(*frame.stream.buffer, copy.dst,
+                                vk::BufferCopy{.srcOffset = copy.srcOffset,
+                                               .dstOffset = 0,
+                                               .size = copy.size});
+        }
+        // After: the copy writes must be visible to vertex-input reads
+        // (the shadow pass is the first consumer).
+        for (vk::BufferMemoryBarrier2& barrier : barriers) {
+            barrier.srcStageMask = Stage::eTransfer;
+            barrier.srcAccessMask = Access::eTransferWrite;
+            barrier.dstStageMask = Stage::eVertexInput;
+            barrier.dstAccessMask = Access::eVertexAttributeRead;
+        }
+        commands.pipelineBarrier2(vk::DependencyInfo{
+            .bufferMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size()),
+            .pBufferMemoryBarriers = barriers.data()});
+    }
+
+    // Record the particle compute dispatches (M9) between the compute
+    // timestamps. Always records the timestamps and the host-write
+    // barrier (instance ring data and params uniforms are host-written
+    // every frame), even with no particle systems.
+    void recordCompute(Frame& frame) {
+        using Stage = vk::PipelineStageFlagBits2;
+        using Access = vk::AccessFlagBits2;
+        const auto& commands = frame.commands;
+        if (*frame.timestamps)
+            commands.writeTimestamp2(Stage::eComputeShader, *frame.timestamps, 1);
+
+        // Host writes (ring instance data, particle params) -> shader
+        // reads. Coherent memory makes the writes visible, but the
+        // execution dependency still needs stating.
+        const vk::MemoryBarrier2 hostBarrier{
+            .srcStageMask = Stage::eHost,
+            .srcAccessMask = Access::eHostWrite,
+            .dstStageMask = Stage::eComputeShader | Stage::eVertexShader,
+            .dstAccessMask = Access::eShaderRead | Access::eUniformRead};
+        commands.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1,
+                                                     .pMemoryBarriers = &hostBarrier});
+
+        if (!preparedParticles.empty() && *particleComputePipeline) {
+            // Zero the spawn counters first. Barrier 1 orders the
+            // previous frame's atomic claims before the fill writes;
+            // barrier 2 orders the fills and the previous frame's
+            // particle-buffer reads/writes before this dispatch.
+            std::vector<vk::BufferMemoryBarrier2> counterBarriers;
+            std::vector<vk::BufferMemoryBarrier2> dispatchBarriers;
+            for (const PreparedParticles& prepared : preparedParticles) {
+                const GpuParticleSystem& system = particleSystems.at(prepared.id);
+                counterBarriers.push_back(vk::BufferMemoryBarrier2{
+                    .srcStageMask = Stage::eComputeShader,
+                    .srcAccessMask = Access::eShaderWrite,
+                    .dstStageMask = Stage::eTransfer,
+                    .dstAccessMask = Access::eTransferWrite,
+                    .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .buffer = *system.counter.buffer,
+                    .offset = 0,
+                    .size = VK_WHOLE_SIZE});
+                dispatchBarriers.push_back(vk::BufferMemoryBarrier2{
+                    .srcStageMask = Stage::eTransfer,
+                    .srcAccessMask = Access::eTransferWrite,
+                    .dstStageMask = Stage::eComputeShader,
+                    .dstAccessMask = Access::eShaderRead | Access::eShaderWrite,
+                    .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .buffer = *system.counter.buffer,
+                    .offset = 0,
+                    .size = VK_WHOLE_SIZE});
+                dispatchBarriers.push_back(vk::BufferMemoryBarrier2{
+                    .srcStageMask = Stage::eComputeShader | Stage::eVertexShader,
+                    .srcAccessMask = Access::eShaderWrite | Access::eShaderRead,
+                    .dstStageMask = Stage::eComputeShader,
+                    .dstAccessMask = Access::eShaderRead | Access::eShaderWrite,
+                    .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .buffer = *system.particles.buffer,
+                    .offset = 0,
+                    .size = VK_WHOLE_SIZE});
+            }
+            commands.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount =
+                    static_cast<std::uint32_t>(counterBarriers.size()),
+                .pBufferMemoryBarriers = counterBarriers.data()});
+            for (const PreparedParticles& prepared : preparedParticles) {
+                const GpuParticleSystem& system = particleSystems.at(prepared.id);
+                commands.fillBuffer(*system.counter.buffer, 0, 4, 0);
+            }
+            commands.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount =
+                    static_cast<std::uint32_t>(dispatchBarriers.size()),
+                .pBufferMemoryBarriers = dispatchBarriers.data()});
+
+            commands.bindPipeline(vk::PipelineBindPoint::eCompute,
+                                  *particleComputePipeline);
+            for (const PreparedParticles& prepared : preparedParticles) {
+                const GpuParticleSystem& system = particleSystems.at(prepared.id);
+                const std::uint32_t groups =
+                    particleWorkgroupCount(system.capacity, particleWorkgroupSize);
+                commands.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+                                            *computePipelineLayout, 0,
+                                            *system.computeSets[frameIndex], nullptr);
+                if (prepared.initialise) {
+                    const ParticlePushConstants push{.dt = 0.0f,
+                                                     .spawnBudget = prepared.initialAlive,
+                                                     .particleCount = system.capacity,
+                                                     .mode = 1};
+                    commands.pushConstants<ParticlePushConstants>(
+                        *computePipelineLayout, vk::ShaderStageFlagBits::eCompute, 0,
+                        push);
+                    commands.dispatch(groups, 1, 1);
+                    // Init writes -> integrate read/write, same buffer.
+                    const vk::BufferMemoryBarrier2 initBarrier{
+                        .srcStageMask = Stage::eComputeShader,
+                        .srcAccessMask = Access::eShaderWrite,
+                        .dstStageMask = Stage::eComputeShader,
+                        .dstAccessMask = Access::eShaderRead | Access::eShaderWrite,
+                        .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                        .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                        .buffer = *system.particles.buffer,
+                        .offset = 0,
+                        .size = VK_WHOLE_SIZE};
+                    commands.pipelineBarrier2(vk::DependencyInfo{
+                        .bufferMemoryBarrierCount = 1,
+                        .pBufferMemoryBarriers = &initBarrier});
+                }
+                if (frameParticleDt > 0.0f) {
+                    const ParticlePushConstants push{.dt = frameParticleDt,
+                                                     .spawnBudget = prepared.spawnBudget,
+                                                     .particleCount = system.capacity,
+                                                     .mode = 0};
+                    commands.pushConstants<ParticlePushConstants>(
+                        *computePipelineLayout, vk::ShaderStageFlagBits::eCompute, 0,
+                        push);
+                    commands.dispatch(groups, 1, 1);
+                }
+            }
+            // Compute writes -> billboard vertex reads this frame.
+            std::vector<vk::BufferMemoryBarrier2> renderBarriers;
+            for (const PreparedParticles& prepared : preparedParticles) {
+                const GpuParticleSystem& system = particleSystems.at(prepared.id);
+                renderBarriers.push_back(vk::BufferMemoryBarrier2{
+                    .srcStageMask = Stage::eComputeShader,
+                    .srcAccessMask = Access::eShaderWrite,
+                    .dstStageMask = Stage::eVertexShader,
+                    .dstAccessMask = Access::eShaderRead,
+                    .srcQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .dstQueueFamilyIndex = vk::QueueFamilyIgnored,
+                    .buffer = *system.particles.buffer,
+                    .offset = 0,
+                    .size = VK_WHOLE_SIZE});
+            }
+            commands.pipelineBarrier2(vk::DependencyInfo{
+                .bufferMemoryBarrierCount =
+                    static_cast<std::uint32_t>(renderBarriers.size()),
+                .pBufferMemoryBarriers = renderBarriers.data()});
+        }
+        if (*frame.timestamps)
+            commands.writeTimestamp2(Stage::eComputeShader, *frame.timestamps, 2);
+    }
+
+    // Instanced fields for one transparency queue. One draw call per
+    // field regardless of instance count -- that is the point, and
+    // stats.instancedDrawCalls / instancedInstances prove it.
+    void drawInstanced(const vk::raii::CommandBuffer& commands, const FrameData& data,
+                       bool transparentPass) {
+        for (const PreparedInstanced& prepared : preparedInstanced) {
+            const InstancedDrawItem& item = *prepared.item;
+            if (item.material.isTransparent() != transparentPass) continue;
+            if (prepared.culled) {
+                ++stats.culledItems;
+                continue;
+            }
+            const GpuMesh& gpu = gpuMesh(item.mesh);
+            const bool lines = item.mesh->topology == Topology::LineList;
+            const vk::raii::Pipeline& pipeline =
+                lines ? linePipeline
+                : data.wireframe && *instancedWireframePipeline
+                    ? instancedWireframePipeline
+                : item.material.isTransparent() ? instancedTransparentPipeline
+                : item.material.doubleSided ? instancedDoubleSidedPipeline
+                                            : instancedOpaquePipeline;
+            commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+            const std::array sets{materialSet(item.material), prepared.instanceSet};
+            commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                        *instancedPipelineLayout, 1, sets, nullptr);
+            const float flags = (item.material.unlit ? 1.0f : 0.0f) +
+                                (item.selected ? 2.0f : 0.0f) +
+                                (item.material.alphaMode == AlphaMode::Mask ? 4.0f : 0.0f);
+            const PushConstants push{.model = glm::mat4{1.0f},
+                                     .albedo = item.material.albedo,
+                                     .emissive = {item.material.emissive,
+                                                  item.material.emissiveIntensity},
+                                     .params = {item.material.roughness,
+                                                item.material.metallic, flags,
+                                                item.material.alphaCutoff},
+                                     .uvParams = {item.material.uvScale.x,
+                                                  item.material.uvScale.y,
+                                                  item.material.normalScale,
+                                                  item.material.aoStrength}};
+            commands.pushConstants<PushConstants>(
+                *instancedPipelineLayout,
+                vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0,
+                push);
+            commands.bindVertexBuffers(0, *gpu.vertices.buffer, vk::DeviceSize{0});
+            if (gpu.indexCount > 0) {
+                commands.bindIndexBuffer(*gpu.indices.buffer, 0, vk::IndexType::eUint32);
+                commands.drawIndexed(gpu.indexCount, prepared.instanceCount, 0, 0, 0);
+            } else {
+                commands.draw(gpu.vertexCount, prepared.instanceCount, 0, 0);
+            }
+            ++stats.drawCalls;
+            ++stats.instancedDrawCalls;
+            stats.instancedInstances += prepared.instanceCount;
+            stats.vertices += gpu.vertexCount * prepared.instanceCount;
+            stats.triangles += static_cast<std::uint32_t>(item.mesh->triangleCount()) *
+                               prepared.instanceCount;
+        }
+    }
+
+    // Particle billboards: one instanced draw per system, capacity
+    // instances (dead particles collapse in the vertex shader).
+    void drawParticles(const vk::raii::CommandBuffer& commands) {
+        for (const PreparedParticles& prepared : preparedParticles) {
+            if (prepared.culled) {
+                ++stats.culledItems;
+                continue;
+            }
+            const GpuParticleSystem& system = particleSystems.at(prepared.id);
+            const vk::raii::Pipeline& pipeline =
+                prepared.config.blendMode == ParticleBlendMode::Additive
+                    ? particleAdditivePipeline
+                    : particleAlphaPipeline;
+            commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+            commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
+                                        *particlePipelineLayout, 1, *system.renderSet,
+                                        nullptr);
+            const ParticleRenderPush push{
+                .model = prepared.config.worldSpace ? glm::mat4{1.0f}
+                                                    : prepared.emitterWorld,
+                .startColor = prepared.config.startColor,
+                .endColor = prepared.config.endColor,
+                .sizeParams = {prepared.config.startSize, prepared.config.endSize,
+                               std::bit_cast<float>(prepared.config.seed),
+                               0.0f}};
+            commands.pushConstants<ParticleRenderPush>(
+                *particlePipelineLayout, vk::ShaderStageFlagBits::eVertex, 0, push);
+            commands.draw(6, system.capacity, 0, 0);
+            ++stats.drawCalls;
+            ++stats.particleDrawCalls;
+            stats.vertices += system.capacity * 6;
+            stats.triangles += system.capacity * 2;
+        }
     }
 
     void drawItems(const vk::raii::CommandBuffer& commands, const FrameData& data,
@@ -1765,7 +2549,9 @@ struct Renderer::Impl {
             stats.triangles += static_cast<std::uint32_t>(item.mesh->triangleCount());
         };
         for (const Queued& queued : opaque) draw(*queued.item);
+        drawInstanced(commands, data, false);
         for (const Queued& queued : transparent) draw(*queued.item);
+        drawInstanced(commands, data, true);
         stats.loadedMeshes = meshCache.size();
         stats.meshBytes = 0;
         for (const auto& [id, mesh] : meshCache)
@@ -1795,20 +2581,434 @@ struct Renderer::Impl {
         log::info("Screenshot saved to {}", path);
     }
 
-    // Upload new meshes/textures before recording; uploads submit their own
-    // work and must never happen mid-recording.
+    // --- Streaming uploads (M9) -------------------------------------------
+    // The ring buffer replaces the synchronous staging upload for the
+    // per-frame data: dynamic-mesh vertices (cloth/soft) and instance
+    // lists. Before M9 a version-bumped mesh paid upload(): create
+    // staging buffer + device buffer, submit a copy, wait on a fence --
+    // a full GPU round trip per dynamic mesh per frame, stalling the
+    // CPU until the queue drained to that copy. Now the CPU memcpy's
+    // into this frame slot's host-visible ring (no allocation, no
+    // submit, no wait) and the copy into the persistent device-local
+    // vertex buffer is recorded in the frame's own command buffer,
+    // ordered by barriers. Instance data is read by the vertex shader
+    // directly from the ring (storage buffer): one read per instance
+    // per frame, so the host-visible placement costs little and saves
+    // the copy entirely.
+    //
+    // prepareUploads runs after the current slot's fence wait in both
+    // the sandbox and editor paths, which is what makes resetting the
+    // ring cursor, resetting the instance descriptor pool and growing
+    // the ring (destroying the old buffer) safe.
+
+    void ensureStreamCapacity(Frame& frame, std::size_t needed) {
+        if (frame.streamCapacity >= needed) return;
+        std::size_t capacity = frame.streamCapacity == 0 ? std::size_t{1} << 20
+                                                         : frame.streamCapacity * 2;
+        while (capacity < needed) capacity *= 2;
+        frame.stream = GpuBuffer{}; // old buffer: slot fence signalled, safe
+        frame.streamMapped = nullptr;
+        frame.stream = createBuffer(context, capacity,
+                                    vk::BufferUsageFlagBits::eTransferSrc |
+                                        vk::BufferUsageFlagBits::eStorageBuffer,
+                                    vk::MemoryPropertyFlagBits::eHostVisible |
+                                        vk::MemoryPropertyFlagBits::eHostCoherent);
+        frame.streamMapped = frame.stream.memory.mapMemory(0, capacity);
+        frame.streamCapacity = capacity;
+        log::debug("Renderer: streaming ring grown to {} KiB", capacity / 1024);
+    }
+
+    // Suballocate from the ring. Capacity is pre-sized for the whole
+    // frame (estimateStreamBytes), so this never grows mid-frame --
+    // growing would invalidate descriptor sets and pending copies that
+    // already point into the old buffer. Returns nullopt only if the
+    // estimate was wrong, and callers fall back gracefully.
+    std::optional<std::size_t> streamAlloc(Frame& frame, std::size_t bytes) {
+        constexpr std::size_t alignment = 256;
+        const std::size_t offset =
+            (frame.streamOffset + alignment - 1) & ~(alignment - 1);
+        if (offset + bytes > frame.streamCapacity) return std::nullopt;
+        frame.streamOffset = offset + bytes;
+        return offset;
+    }
+
+    // Bytes this frame will stream: version-bumped dynamic meshes with
+    // unchanged counts, plus every instanced item's instance list.
+    std::size_t estimateStreamBytes(const FrameData& data) const {
+        std::size_t total = 0;
+        const auto meshBytes = [this](const MeshPtr& mesh) -> std::size_t {
+            if (!mesh || mesh->vertices.empty()) return 0;
+            const auto it = meshCache.find(mesh->id());
+            if (it == meshCache.end() || it->second.version == mesh->version())
+                return 0;
+            if (it->second.vertexCount != mesh->vertices.size() ||
+                it->second.indexCount != mesh->indices.size())
+                return 0; // resize: synchronous path, no ring space
+            return mesh->vertices.size() * sizeof(Vertex) + 256;
+        };
+        for (const DrawItem& item : data.items) total += meshBytes(item.mesh);
+        for (const InstancedDrawItem& item : data.instancedItems) {
+            total += meshBytes(item.mesh);
+            total += item.instances.size() * sizeof(InstanceData) + 256;
+        }
+        return total;
+    }
+
+    // Upload a mesh, streaming the vertices if this is a dynamic
+    // (version-bumped, same-count) update.
+    void streamOrUploadMesh(Frame& frame, const MeshPtr& mesh) {
+        if (!mesh || mesh->vertices.empty()) return;
+        const auto it = meshCache.find(mesh->id());
+        if (it != meshCache.end() && it->second.version != mesh->version() &&
+            it->second.vertexCount == mesh->vertices.size() &&
+            it->second.indexCount == mesh->indices.size()) {
+            const std::size_t bytes = mesh->vertices.size() * sizeof(Vertex);
+            if (const auto offset = streamAlloc(frame, bytes)) {
+                const auto start = std::chrono::steady_clock::now();
+                std::memcpy(static_cast<char*>(frame.streamMapped) + *offset,
+                            mesh->vertices.data(), bytes);
+                frameDynamicUploadMs += std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count();
+                frameStreamedBytes += bytes;
+                ++frameDynamicUploads;
+                pendingStreamCopies.push_back(
+                    {*offset, *it->second.vertices.buffer, bytes});
+                it->second.version = mesh->version();
+                it->second.source = mesh;
+                return;
+            }
+            log::warn("Renderer: streaming ring too small for dynamic mesh '{}'; "
+                      "falling back to synchronous upload",
+                      mesh->name);
+        }
+        (void)gpuMesh(mesh);
+    }
+
+    void prepareInstancedItem(Frame& frame, const Frustum& frustum,
+                              const InstancedDrawItem& item) {
+        if (!item.mesh || item.mesh->vertices.empty() || item.instances.empty())
+            return;
+        // The descriptor range must fit maxStorageBufferRange; clamp
+        // the drawn count rather than failing the whole field.
+        const std::uint32_t maxInstances = static_cast<std::uint32_t>(
+            context.maxStorageBufferRange() / sizeof(InstanceData));
+        const std::uint32_t count = std::min<std::uint32_t>(
+            static_cast<std::uint32_t>(item.instances.size()),
+            std::max(maxInstances, 1u));
+        if (count < item.instances.size() && !warnedInstanceClamp) {
+            warnedInstanceClamp = true;
+            log::warn("Renderer: instanced field of {} exceeds the storage-buffer "
+                      "range; drawing {} instances",
+                      item.instances.size(), count);
+        }
+        const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(InstanceData);
+        const auto offset = streamAlloc(frame, bytes);
+        if (!offset) {
+            log::error("Renderer: streaming ring too small for {} instances; "
+                       "skipping instanced draw",
+                       count);
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        std::memcpy(static_cast<char*>(frame.streamMapped) + *offset,
+                    item.instances.data(), bytes);
+        frameDynamicUploadMs += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count();
+        frameStreamedBytes += bytes;
+        ++frameDynamicUploads;
+        try {
+            auto sets = vk::raii::DescriptorSets(
+                context.device(),
+                vk::DescriptorSetAllocateInfo{.descriptorPool = *frame.instancePool,
+                                              .descriptorSetCount = 1,
+                                              .pSetLayouts = &*instanceLayout});
+            vk::raii::DescriptorSet set = std::move(sets.front());
+            const vk::DescriptorBufferInfo bufferInfo{.buffer = *frame.stream.buffer,
+                                                      .offset = *offset,
+                                                      .range = bytes};
+            context.device().updateDescriptorSets(
+                vk::WriteDescriptorSet{.dstSet = *set,
+                                       .dstBinding = 0,
+                                       .descriptorCount = 1,
+                                       .descriptorType =
+                                           vk::DescriptorType::eStorageBuffer,
+                                       .pBufferInfo = &bufferInfo},
+                nullptr);
+            const vk::DescriptorSet handle = *set;
+            // The pool owns the set until reset; releasing the RAII
+            // wrapper without freeing is exactly the pool-reset model.
+            (void)set.release();
+            preparedInstanced.push_back(
+                {&item, handle, count,
+                 !frustum.intersectsSphere(item.boundsCenter, item.boundsRadius)});
+        } catch (const vk::OutOfPoolMemoryError&) {
+            log::error("Renderer: instance descriptor pool exhausted; "
+                       "skipping instanced draw");
+        }
+    }
+
+    // Find or create the GPU system for one particle item. Recreated
+    // (old buffers retired) when the seed changes or the clamped
+    // capacity changes; parameter edits otherwise live-update through
+    // the per-frame params uniform without resetting the simulation.
+    GpuParticleSystem* ensureParticleSystem(const ParticleDrawItem& item,
+                                            const ParticleComponent& config) {
+        const std::uint32_t byStorage = static_cast<std::uint32_t>(
+            context.maxStorageBufferRange() / 32); // 32 bytes per particle
+        const std::uint64_t byWorkgroups =
+            static_cast<std::uint64_t>(context.maxComputeWorkGroupCountX()) *
+            particleWorkgroupSize;
+        const std::uint32_t capacity = std::max(
+            1u, std::min({config.maxParticles, byStorage,
+                          static_cast<std::uint32_t>(
+                              std::min<std::uint64_t>(byWorkgroups, 0xffffffffull))}));
+        const auto existing = particleSystems.find(item.id);
+        if (existing != particleSystems.end() && existing->second.seed == config.seed &&
+            existing->second.capacity == capacity) {
+            return &existing->second;
+        }
+        if (existing != particleSystems.end()) {
+            retiredParticleSystems.push_back({std::move(existing->second), 1});
+            particleSystems.erase(existing);
+        }
+        GpuParticleSystem system;
+        system.capacity = capacity;
+        system.seed = config.seed;
+        system.particles = createBuffer(
+            context, static_cast<vk::DeviceSize>(capacity) * 32,
+            vk::BufferUsageFlagBits::eStorageBuffer,
+            vk::MemoryPropertyFlagBits::eDeviceLocal);
+        system.counter = createBuffer(
+            context, 16,
+            vk::BufferUsageFlagBits::eStorageBuffer |
+                vk::BufferUsageFlagBits::eTransferDst,
+            vk::MemoryPropertyFlagBits::eDeviceLocal);
+        try {
+            for (std::size_t slot = 0; slot < kFramesInFlight; ++slot) {
+                system.params[slot] = createBuffer(
+                    context, sizeof(ParticleParams),
+                    vk::BufferUsageFlagBits::eUniformBuffer,
+                    vk::MemoryPropertyFlagBits::eHostVisible |
+                        vk::MemoryPropertyFlagBits::eHostCoherent);
+                system.paramsMapped[slot] =
+                    system.params[slot].memory.mapMemory(0, sizeof(ParticleParams));
+                auto sets = vk::raii::DescriptorSets(
+                    context.device(),
+                    vk::DescriptorSetAllocateInfo{.descriptorPool = *computePool,
+                                                  .descriptorSetCount = 1,
+                                                  .pSetLayouts = &*computeLayout});
+                system.computeSets[slot] = std::move(sets.front());
+                const std::array bufferInfos{
+                    vk::DescriptorBufferInfo{.buffer = *system.particles.buffer,
+                                             .offset = 0,
+                                             .range = VK_WHOLE_SIZE},
+                    vk::DescriptorBufferInfo{.buffer = *system.counter.buffer,
+                                             .offset = 0,
+                                             .range = VK_WHOLE_SIZE},
+                    vk::DescriptorBufferInfo{.buffer = *system.params[slot].buffer,
+                                             .offset = 0,
+                                             .range = sizeof(ParticleParams)},
+                };
+                std::array<vk::WriteDescriptorSet, 3> writes{};
+                for (std::uint32_t binding = 0; binding < 3; ++binding) {
+                    writes[binding] = {
+                        .dstSet = *system.computeSets[slot],
+                        .dstBinding = binding,
+                        .descriptorCount = 1,
+                        .descriptorType = binding == 2
+                                              ? vk::DescriptorType::eUniformBuffer
+                                              : vk::DescriptorType::eStorageBuffer,
+                        .pBufferInfo = &bufferInfos[binding]};
+                }
+                context.device().updateDescriptorSets(writes, nullptr);
+            }
+            auto renderSets = vk::raii::DescriptorSets(
+                context.device(),
+                vk::DescriptorSetAllocateInfo{.descriptorPool = *particleRenderPool,
+                                              .descriptorSetCount = 1,
+                                              .pSetLayouts = &*particleRenderLayout});
+            system.renderSet = std::move(renderSets.front());
+            const vk::DescriptorBufferInfo renderInfo{.buffer = *system.particles.buffer,
+                                                      .offset = 0,
+                                                      .range = VK_WHOLE_SIZE};
+            context.device().updateDescriptorSets(
+                vk::WriteDescriptorSet{.dstSet = *system.renderSet,
+                                       .dstBinding = 0,
+                                       .descriptorCount = 1,
+                                       .descriptorType =
+                                           vk::DescriptorType::eStorageBuffer,
+                                       .pBufferInfo = &renderInfo},
+                nullptr);
+        } catch (const vk::OutOfPoolMemoryError&) {
+            log::error("Renderer: particle descriptor pool exhausted; "
+                       "skipping particle system {}",
+                       item.id);
+            return nullptr;
+        }
+        if (capacity < config.maxParticles) {
+            log::warn("Renderer: particle system {} capacity clamped {} -> {} by "
+                      "device limits (storage range / workgroup count)",
+                      item.id, config.maxParticles, capacity);
+        }
+        log::info("Renderer: particle system {} created, capacity {} ({} KiB state)",
+                  item.id, capacity, capacity * 32 / 1024);
+        return &particleSystems.emplace(item.id, std::move(system)).first->second;
+    }
+
+    void prepareParticles(Frame& frame, const Frustum& frustum, const FrameData& data) {
+        if (!data.particleSystems.empty() && !computeSupported) {
+            if (!warnedComputeDisabled) {
+                warnedComputeDisabled = true;
+                log::warn("Renderer: {} particle system(s) requested but compute "
+                          "is unavailable; particles disabled on this device",
+                          data.particleSystems.size());
+            }
+            return;
+        }
+        // Clamp dt: a hitch (window drag, breakpoint) must not teleport
+        // particles or burst-spawn a whole capacity at once.
+        const float dt = std::isfinite(data.deltaTime)
+                             ? std::clamp(data.deltaTime, 0.0f, 0.05f)
+                             : 0.0f;
+        frameParticleDt = dt;
+        for (const ParticleDrawItem& item : data.particleSystems) {
+            const ParticleComponent config = item.config.sanitized();
+            GpuParticleSystem* system = ensureParticleSystem(item, config);
+            if (!system) continue;
+            system->lastSeenFrame = frameCounter;
+
+            // Resolve authored local-space values into simulation
+            // space. World-space systems simulate where they spawn
+            // (trails behind a moving emitter); local-space systems
+            // simulate around the origin and the billboard draw applies
+            // the emitter world matrix.
+            ParticleParams params;
+            const glm::mat4& world = item.emitterWorld;
+            glm::mat3 rotation{world};
+            for (int column = 0; column < 3; ++column) {
+                const float length = glm::length(rotation[column]);
+                if (length > 1e-6f) rotation[column] /= length;
+            }
+            glm::vec3 direction = config.direction;
+            if (config.worldSpace) {
+                params.emitterBasis = glm::mat4{rotation};
+                params.emitterPosition = {glm::vec3{world[3]}, 1.0f};
+                direction = rotation * config.direction;
+                const auto place = [&world](const glm::vec3& offset) {
+                    return glm::vec3{world * glm::vec4{offset, 1.0f}};
+                };
+                params.attractor = {place(config.attractorOffset),
+                                    config.attractorStrength};
+                params.repulsor = {place(config.repulsorOffset),
+                                   config.repulsorStrength};
+                params.sphere = {place(config.sphereOffset), config.sphereRadius};
+            } else {
+                params.emitterBasis = glm::mat4{1.0f};
+                params.emitterPosition = {0.0f, 0.0f, 0.0f, 1.0f};
+                params.attractor = {config.attractorOffset, config.attractorStrength};
+                params.repulsor = {config.repulsorOffset, config.repulsorStrength};
+                params.sphere = {config.sphereOffset, config.sphereRadius};
+            }
+            const float directionLength = glm::length(direction);
+            direction = directionLength > 1e-6f ? direction / directionLength
+                                                : glm::vec3{0.0f, 1.0f, 0.0f};
+            params.emitterDirection = {direction, config.speed};
+            params.boxExtents = {config.boxExtents, 0.0f};
+            params.gravityDrag = {config.gravity, config.drag};
+            params.lifeParams = {config.lifetime, config.lifetimeJitter,
+                                 config.speedJitter,
+                                 glm::radians(config.coneAngleDegrees)};
+            params.collideParams = {config.planeHeight, config.restitution,
+                                    config.bounceFriction,
+                                    static_cast<float>(static_cast<int>(config.shape))};
+            params.flags = {config.seed, config.looping ? 1u : 0u,
+                            config.collidePlane ? 1u : 0u, system->spawnSerial};
+            std::memcpy(system->paramsMapped[frameIndex], &params, sizeof(params));
+            (void)frame; // slot identity comes from frameIndex
+
+            PreparedParticles prepared;
+            prepared.id = item.id;
+            prepared.config = config;
+            prepared.emitterWorld = item.emitterWorld;
+            prepared.culled =
+                !frustum.intersectsSphere(item.boundsCenter, item.boundsRadius);
+            if (system->needsInit) {
+                prepared.initialise = true;
+                prepared.initialAlive = static_cast<std::uint32_t>(std::clamp(
+                    std::round(config.estimatedAlive()), 0.0f,
+                    static_cast<float>(system->capacity)));
+                system->needsInit = false;
+            }
+            if (dt > 0.0f && config.looping && config.emissionRate > 0.0f) {
+                system->spawnAccumulator +=
+                    static_cast<double>(config.emissionRate) * dt;
+                const auto budget = static_cast<std::uint32_t>(std::min(
+                    std::floor(system->spawnAccumulator),
+                    static_cast<double>(system->capacity)));
+                system->spawnAccumulator -= budget;
+                system->spawnAccumulator =
+                    std::min(system->spawnAccumulator,
+                             static_cast<double>(system->capacity));
+                prepared.spawnBudget = budget;
+                system->spawnSerial += budget;
+            }
+            preparedParticles.push_back(prepared);
+        }
+        // Purge systems whose entity disappeared (scene switch): after
+        // ~10 s unseen, retire the buffers. Until then a returning
+        // entity resumes its simulation where it left off.
+        for (auto it = particleSystems.begin(); it != particleSystems.end();) {
+            if (frameCounter - it->second.lastSeenFrame > 600) {
+                retiredParticleSystems.push_back({std::move(it->second), 1});
+                it = particleSystems.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Upload new meshes/textures and prepare M9 work before recording;
+    // synchronous uploads submit their own work and must never happen
+    // mid-recording. Called after the current slot's fence wait.
     void prepareUploads(const FrameData& data) {
-        // Destroy mesh buffers retired by a version bump (dynamic
-        // cloth/soft meshes) once every frame that could read them has
-        // finished: this call happens after the current slot's fence
-        // wait, so an entry retired during the previous frame is safe.
+        // Destroy buffers retired by a replacement (dynamic-mesh
+        // resize, particle seed/capacity change) once every frame that
+        // could read them has finished: this call happens after the
+        // current slot's fence wait, so an entry retired during the
+        // previous frame is safe.
         std::erase_if(retiredMeshes, [](RetiredMesh& retired) {
             return --retired.framesLeft <= 0;
         });
+        std::erase_if(retiredParticleSystems, [](RetiredParticles& retired) {
+            return --retired.framesLeft <= 0;
+        });
+        ++frameCounter;
+        pendingStreamCopies.clear();
+        preparedInstanced.clear();
+        preparedParticles.clear();
+        frameStreamedBytes = 0;
+        frameDynamicUploads = 0;
+        frameDynamicUploadMs = 0.0;
+        frameParticleDt = 0.0f;
+
+        Frame& frame = frames[frameIndex];
+        ensureStreamCapacity(frame, estimateStreamBytes(data));
+        frame.streamOffset = 0;
+        frame.instancePool.reset(); // last use of this slot has finished
+
+        const Frustum frustum{data.projection * data.view};
         for (const DrawItem& item : data.items) {
-            if (item.mesh && !item.mesh->vertices.empty()) (void)gpuMesh(item.mesh);
+            streamOrUploadMesh(frame, item.mesh);
             (void)materialSet(item.material);
         }
+        for (const InstancedDrawItem& item : data.instancedItems) {
+            streamOrUploadMesh(frame, item.mesh);
+            (void)materialSet(item.material);
+            prepareInstancedItem(frame, frustum, item);
+        }
+        prepareParticles(frame, frustum, data);
     }
 
     // --- GPU timestamp queries ---------------------------------------------
@@ -1819,26 +3019,34 @@ struct Renderer::Impl {
 
     void readTimestamps(Frame& frame) {
         if (!frame.timestampsWritten || !*frame.timestamps) return;
-        std::array<std::uint64_t, 2> values{};
+        std::array<std::uint64_t, 4> values{};
         const vk::Result result = frame.timestamps.getResults(
-            0, 2, sizeof(values), values.data(), sizeof(std::uint64_t),
+            0, 4, sizeof(values), values.data(), sizeof(std::uint64_t),
             vk::QueryResultFlagBits::e64); // no eWait: never block on this
         if (result != vk::Result::eSuccess) return; // not ready yet; keep last
-        std::uint64_t delta = values[1] - values[0];
-        const std::uint32_t bits = context.timestampValidBits();
-        if (bits < 64) delta &= (std::uint64_t{1} << bits) - 1; // wrap mask
-        gpuFrameMs = static_cast<float>(static_cast<double>(delta) *
-                                        static_cast<double>(context.timestampPeriod()) /
-                                        1.0e6);
+        const auto toMs = [this](std::uint64_t begin, std::uint64_t end) {
+            std::uint64_t delta = end - begin;
+            const std::uint32_t bits = context.timestampValidBits();
+            if (bits < 64) delta &= (std::uint64_t{1} << bits) - 1; // wrap mask
+            return static_cast<float>(static_cast<double>(delta) *
+                                      static_cast<double>(context.timestampPeriod()) /
+                                      1.0e6);
+        };
+        gpuFrameMs = toMs(values[0], values[3]);
+        gpuComputeMs = toMs(values[1], values[2]);
         gpuTimeMeasured = true;
+        computeTimeMeasured = true;
         stats.gpuTimeAvailable = true;
         stats.gpuFrameMs = gpuFrameMs;
+        stats.gpuComputeTimeAvailable = true;
+        stats.gpuComputeMs = gpuComputeMs;
     }
 
     // Call just after commands.begin(): reset, then stamp the start.
+    // Queries 1/2 (compute start/end) are stamped in recordCompute.
     void beginTimestamps(const vk::raii::CommandBuffer& commands, Frame& frame) {
         if (!*frame.timestamps) return;
-        commands.resetQueryPool(*frame.timestamps, 0, 2);
+        commands.resetQueryPool(*frame.timestamps, 0, 4);
         commands.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, *frame.timestamps, 0);
     }
 
@@ -1846,7 +3054,7 @@ struct Renderer::Impl {
     void endTimestamps(const vk::raii::CommandBuffer& commands, Frame& frame) {
         if (!*frame.timestamps) return;
         commands.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, *frame.timestamps,
-                                 1);
+                                 3);
         frame.timestampsWritten = true;
     }
 
@@ -2141,6 +3349,46 @@ struct Renderer::Impl {
     vk::raii::Pipeline skyPipeline{nullptr};
     vk::raii::Pipeline tonemapPipeline{nullptr};
     vk::raii::Pipeline shadowPipeline{nullptr};
+    // M9 compute/particles/instancing. Layouts and pools are
+    // format-independent (created once); the graphics pipelines are
+    // rebuilt with the rest in createPipelines.
+    bool computeSupported = false;
+    std::uint32_t particleWorkgroupSize = 256;
+    vk::raii::DescriptorSetLayout computeLayout{nullptr};
+    vk::raii::DescriptorSetLayout particleRenderLayout{nullptr};
+    vk::raii::DescriptorSetLayout instanceLayout{nullptr};
+    vk::raii::DescriptorPool computePool{nullptr};
+    vk::raii::DescriptorPool particleRenderPool{nullptr};
+    vk::raii::PipelineLayout computePipelineLayout{nullptr};
+    vk::raii::PipelineLayout particlePipelineLayout{nullptr};
+    vk::raii::PipelineLayout instancedPipelineLayout{nullptr};
+    vk::raii::Pipeline particleComputePipeline{nullptr};
+    vk::raii::Pipeline particleAdditivePipeline{nullptr};
+    vk::raii::Pipeline particleAlphaPipeline{nullptr};
+    vk::raii::Pipeline instancedOpaquePipeline{nullptr};
+    vk::raii::Pipeline instancedDoubleSidedPipeline{nullptr};
+    vk::raii::Pipeline instancedTransparentPipeline{nullptr};
+    vk::raii::Pipeline instancedWireframePipeline{nullptr};
+    vk::raii::Pipeline shadowInstancedPipeline{nullptr};
+    std::unordered_map<std::uint64_t, GpuParticleSystem> particleSystems;
+    struct RetiredParticles {
+        GpuParticleSystem system;
+        int framesLeft = 1;
+    };
+    std::vector<RetiredParticles> retiredParticleSystems;
+    // Per-frame prepared work, filled by prepareUploads and consumed
+    // by recordScene. Pointers in preparedInstanced reference the
+    // FrameData being recorded.
+    std::vector<PreparedParticles> preparedParticles;
+    std::vector<PreparedInstanced> preparedInstanced;
+    std::vector<PendingStreamCopy> pendingStreamCopies;
+    float frameParticleDt = 0.0f;
+    std::uint64_t frameStreamedBytes = 0;
+    std::uint32_t frameDynamicUploads = 0;
+    double frameDynamicUploadMs = 0.0;
+    std::uint64_t frameCounter = 0;
+    bool warnedComputeDisabled = false;
+    bool warnedInstanceClamp = false;
     // The one directional shadow map (shared across frame slots; see
     // createShadowMap) and this frame's plan for it, decided in
     // writeUniform and consumed by recordShadowPass.
@@ -2179,6 +3427,8 @@ struct Renderer::Impl {
     // Last GPU timestamp measurement; copied into stats each frame.
     bool gpuTimeMeasured = false;
     float gpuFrameMs = 0.0f;
+    bool computeTimeMeasured = false;
+    float gpuComputeMs = 0.0f;
     // Offscreen editor viewport target (see resizeViewport). Destroyed
     // before the context because it is declared after it.
     struct ViewportDepth {

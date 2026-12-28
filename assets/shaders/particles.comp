@@ -1,0 +1,225 @@
+#version 450
+// GPU particle simulation (M9), one invocation per particle.
+//
+// State lives in a storage buffer: posAge (xyz position in simulation
+// space, w age in seconds) and velLife (xyz velocity, w lifetime).
+// Simulation space is world space for worldSpace emitters and emitter-
+// local space otherwise; the CPU resolves emitter position/direction/
+// force centres into that space each frame (ParticleParams), so this
+// shader never needs the entity transform.
+//
+// Respawn is budget-based, not time-based: the CPU accumulates
+// emissionRate * dt into a spawn budget (with the fractional remainder
+// carried across frames) and passes it as a push constant. Dead
+// particles claim budget slots with an atomic counter; claimants
+// respawn, the rest stay dead. That gives an exact long-term emission
+// rate with no sorting, no free-list and no CPU readback. The counter
+// buffer is zeroed by vkCmdFillBuffer before each dispatch, ordered by
+// barriers in the renderer (see recordCompute in RendererImpl.hpp).
+//
+// Randomness is a hash of (seed, particle index, spawn serial): the
+// serial is the global claim number, so every respawn of every
+// particle gets fresh values, deterministically for a given seed and
+// frame sequence. No RNG state is stored per particle.
+
+// Workgroup size is a specialization constant: the renderer queries
+// maxComputeWorkGroupInvocations and picks min(256, limit), so the same
+// SPIR-V runs on hardware with smaller workgroups.
+layout(local_size_x_id = 0) in;
+
+struct Particle {
+    vec4 posAge;  // xyz position, w age (s); age >= lifetime means dead
+    vec4 velLife; // xyz velocity, w lifetime (s)
+};
+
+layout(set = 0, binding = 0) buffer Particles {
+    Particle particles[];
+};
+layout(set = 0, binding = 1) buffer SpawnCounter {
+    uint spawnClaims;
+};
+// Must match ParticleParams in RendererImpl.hpp (std140, 16-byte members).
+layout(set = 0, binding = 2) uniform Params {
+    mat4 emitterBasis;      // rotation columns: local axes in sim space
+    vec4 emitterPosition;   // xyz spawn origin in sim space
+    vec4 emitterDirection;  // xyz normalised, w mean speed (m/s)
+    vec4 boxExtents;        // xyz half extents (Box shape), local metres
+    vec4 gravityDrag;       // xyz gravity (m/s^2), w drag (1/s)
+    vec4 attractor;         // xyz centre, w strength (+ pulls in)
+    vec4 repulsor;          // xyz centre, w strength (+ pushes away)
+    vec4 sphere;            // xyz centre, w radius (0 = disabled)
+    vec4 lifeParams;        // lifetime, lifetimeJitter, speedJitter, coneAngle (rad)
+    vec4 collideParams;     // planeHeight, restitution, bounceFriction, shape
+    uvec4 flags;            // seed, looping, collidePlane, spawnSerialBase
+} params;
+
+layout(push_constant) uniform Push {
+    float dt;
+    uint spawnBudget;   // integrate mode: respawns allowed this frame
+    uint particleCount;
+    uint mode;          // 0 = integrate, 1 = initialise (budget = initial alive)
+} push;
+
+// PCG-style integer hash: cheap, good enough avalanche for spawn jitter.
+uint hash(uint value) {
+    value = value * 747796405u + 2891336453u;
+    value = ((value >> ((value >> 28u) + 4u)) ^ value) * 277803737u;
+    return (value >> 22u) ^ value;
+}
+
+float unitFloat(uint bits) {
+    return float(bits >> 8u) * (1.0 / 16777216.0);
+}
+
+// A tiny RNG stream seeded per spawn event.
+struct Rng {
+    uint state;
+};
+float next(inout Rng rng) {
+    rng.state = hash(rng.state);
+    return unitFloat(rng.state);
+}
+
+vec3 anyTangent(vec3 direction) {
+    vec3 helper = abs(direction.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    return normalize(cross(helper, direction));
+}
+
+// Spawn one particle. serial makes the random stream unique per respawn.
+Particle spawn(uint index, uint serial) {
+    Rng rng = Rng(hash(params.flags.x ^ (index * 0x85ebca6bu) ^ (serial * 0xc2b2ae35u)));
+    const uint shape = uint(params.collideParams.w + 0.5); // 0 point, 1 cone, 2 box
+
+    vec3 position = params.emitterPosition.xyz;
+    if (shape == 2u) {
+        vec3 local = (vec3(next(rng), next(rng), next(rng)) * 2.0 - 1.0) *
+                     params.boxExtents.xyz;
+        position += mat3(params.emitterBasis) * local;
+    }
+
+    vec3 direction = params.emitterDirection.xyz;
+    if (shape == 1u) {
+        // Uniform directions inside the cone: cos(theta) uniform in
+        // [cos(angle), 1] gives even density over the spherical cap.
+        float cosAngle = cos(params.lifeParams.w);
+        float cosTheta = mix(cosAngle, 1.0, next(rng));
+        float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+        float phi = next(rng) * 6.28318530718;
+        vec3 tangent = anyTangent(direction);
+        vec3 bitangent = cross(direction, tangent);
+        direction = direction * cosTheta +
+                    (tangent * cos(phi) + bitangent * sin(phi)) * sinTheta;
+    }
+    float speed = params.emitterDirection.w *
+                  (1.0 + (next(rng) * 2.0 - 1.0) * params.lifeParams.z);
+    float lifetime = params.lifeParams.x *
+                     (1.0 + (next(rng) * 2.0 - 1.0) * params.lifeParams.y);
+    Particle particle;
+    particle.posAge = vec4(position, 0.0);
+    particle.velLife = vec4(direction * speed, max(lifetime, 0.01));
+    return particle;
+}
+
+vec3 pointForce(vec3 position, vec4 centreStrength, float sign) {
+    if (centreStrength.w == 0.0) return vec3(0.0);
+    vec3 d = centreStrength.xyz - position;
+    float dist2 = dot(d, d);
+    // Plummer softening (0.25 m^2): finite force at the centre, so a
+    // particle falling into the attractor slingshots instead of NaNing.
+    return sign * centreStrength.w * d / pow(dist2 + 0.25, 1.5);
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= push.particleCount) return;
+
+    if (push.mode == 1u) {
+        // Initialise: fill the steady-state population with staggered
+        // ages so the system looks settled on the first frame instead
+        // of bursting from the emitter. Positions are the ballistic
+        // approximation (spawn + v*t + 1/2 g t^2, drag/attractor/
+        // collision ignored); the integrator takes over next frame and
+        // the approximation error washes out within one lifetime.
+        Particle particle = spawn(index, 0u);
+        if (index < push.spawnBudget) {
+            Rng rng = Rng(hash(params.flags.x ^ (index * 0x27d4eb2fu)));
+            float age = next(rng) * particle.velLife.w;
+            particle.posAge.xyz += particle.velLife.xyz * age +
+                                   0.5 * params.gravityDrag.xyz * age * age;
+            particle.velLife.xyz += params.gravityDrag.xyz * age;
+            if (params.flags.z != 0u)
+                particle.posAge.y = max(particle.posAge.y, params.collideParams.x);
+            particle.posAge.w = age;
+        } else {
+            particle.posAge.w = particle.velLife.w + 1.0; // dead, awaiting budget
+        }
+        particles[index] = particle;
+        return;
+    }
+
+    Particle particle = particles[index];
+    particle.posAge.w += push.dt;
+
+    if (particle.posAge.w >= particle.velLife.w) {
+        // Dead. Claim a respawn slot if emission is running.
+        bool respawned = false;
+        if (params.flags.y != 0u && push.spawnBudget > 0u) {
+            uint claim = atomicAdd(spawnClaims, 1u);
+            if (claim < push.spawnBudget) {
+                particle = spawn(index, params.flags.w + claim);
+                // Stagger within the frame so a large budget does not
+                // spawn a visible shell of same-age particles.
+                Rng rng = Rng(hash(params.flags.x ^ (index * 0x165667b1u) ^
+                                   ((params.flags.w + claim) * 0x9fb21c65u)));
+                float age = next(rng) * push.dt;
+                particle.posAge.xyz += particle.velLife.xyz * age;
+                particle.posAge.w = age;
+                respawned = true;
+            }
+        }
+        if (!respawned) {
+            // Stay dead; clamp age so it cannot grow without bound
+            // over a long session (float precision near the emitter).
+            particle.posAge.w = particle.velLife.w + 1.0;
+            particles[index] = particle;
+            return;
+        }
+    }
+
+    // Semi-implicit Euler: velocity first, then position. At 60 Hz
+    // with the forces authored here it is stable and, unlike explicit
+    // Euler, does not gain energy in orbits around the attractor.
+    vec3 acceleration = params.gravityDrag.xyz +
+                        pointForce(particle.posAge.xyz, params.attractor, 1.0) +
+                        pointForce(particle.posAge.xyz, params.repulsor, -1.0);
+    particle.velLife.xyz += acceleration * push.dt;
+    particle.velLife.xyz *= exp(-params.gravityDrag.w * push.dt);
+    particle.posAge.xyz += particle.velLife.xyz * push.dt;
+
+    const float restitution = params.collideParams.y;
+    const float bounceFriction = params.collideParams.z;
+    if (params.flags.z != 0u && particle.posAge.y < params.collideParams.x) {
+        particle.posAge.y = params.collideParams.x;
+        if (particle.velLife.y < 0.0) {
+            particle.velLife.y = -particle.velLife.y * restitution;
+            // Below this the bounce is invisible jitter; rest instead.
+            if (particle.velLife.y < 0.15) particle.velLife.y = 0.0;
+            particle.velLife.xz *= (1.0 - bounceFriction);
+        }
+    }
+    if (params.sphere.w > 0.0) {
+        vec3 d = particle.posAge.xyz - params.sphere.xyz;
+        float dist = length(d);
+        if (dist < params.sphere.w) {
+            vec3 normal = dist > 1e-6 ? d / dist : vec3(0.0, 1.0, 0.0);
+            particle.posAge.xyz = params.sphere.xyz + normal * params.sphere.w;
+            float normalSpeed = dot(particle.velLife.xyz, normal);
+            if (normalSpeed < 0.0) {
+                vec3 tangent = particle.velLife.xyz - normal * normalSpeed;
+                particle.velLife.xyz = tangent * (1.0 - bounceFriction) -
+                                       normal * normalSpeed * restitution;
+            }
+        }
+    }
+    particles[index] = particle;
+}

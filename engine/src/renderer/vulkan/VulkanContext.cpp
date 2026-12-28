@@ -223,6 +223,22 @@ void VulkanContext::createDevice() {
     log::info("GPU timestamps: {} valid bits, {:.1f} ns/tick", timestampValidBits_,
               timestampPeriod_);
 
+    // Compute capability for M9 GPU particles: the queue family's
+    // compute bit plus the limits that size dispatches and storage
+    // buffers. Queried, logged, and handed to the renderer, which
+    // disables particles (only) if compute is unavailable.
+    const auto queueFamily = physicalDevice_.getQueueFamilyProperties()[queueFamily_];
+    const auto& limits = physicalDevice_.getProperties().limits;
+    computeSupported_ = static_cast<bool>(queueFamily.queueFlags & vk::QueueFlagBits::eCompute);
+    maxComputeWorkGroupInvocations_ = limits.maxComputeWorkGroupInvocations;
+    maxComputeWorkGroupCountX_ = limits.maxComputeWorkGroupCount[0];
+    maxStorageBufferRange_ = limits.maxStorageBufferRange;
+    log::info("GPU compute: {} (max workgroup invocations {}, max workgroups X {}, "
+              "max storage buffer {} MiB)",
+              computeSupported_ ? "supported" : "NOT supported on the graphics queue",
+              maxComputeWorkGroupInvocations_, maxComputeWorkGroupCountX_,
+              maxStorageBufferRange_ / (1024 * 1024));
+
     // Enable VK_KHR_dynamic_rendering when offered (see VulkanContext.hpp):
     // the feature itself is already on through the Vulkan 1.3 feature struct
     // above, the extension additionally exposes the KHR-suffixed entry
