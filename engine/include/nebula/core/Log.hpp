@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <string>
 #include <string_view>
@@ -17,6 +18,8 @@ enum class Level { Debug, Info, Warning, Error };
 struct Entry {
     Level level;
     std::string message;
+    std::string timestamp; // local wall clock "HH:MM:SS", for the editor console
+    std::uint64_t sequence = 0; // monotonic; lets the console append incrementally
 };
 
 void write(Level level, std::string_view message);

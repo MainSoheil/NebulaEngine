@@ -214,6 +214,8 @@ public:
         if (input.wasPressed(Key::Z)) toggleAxis(GizmoAxis::Z);
         if (input.wasPressed(Key::F)) editor.focusCameraOnSelected();
         if (input.wasPressed(Key::Delete)) editor.deleteSelected();
+        if (input.isDown(Key::Control) && input.wasPressed(Key::Z)) (void)editor.undo();
+        if (input.isDown(Key::Control) && input.wasPressed(Key::Y)) (void)editor.redo();
         if (input.isDown(Key::Control) && input.wasPressed(Key::D)) editor.duplicateSelected();
         if (input.wasPressed(Key::C)) editor.createPrimitive("Cube");
         if (input.wasPressed(Key::V)) editor.createPrimitive("Sphere");
@@ -228,6 +230,7 @@ public:
         if (input.mouseDown(MouseButton::Left) && editor.selected != kNoEntity) {
             dragDistance_ += std::abs(input.mouseDeltaX()) + std::abs(input.mouseDeltaY());
             if (dragDistance_ > 4.0f) {
+                if (!dragging_) editor.beginTransaction("Gizmo drag");
                 dragging_ = true;
                 const float distance =
                     glm::length(camera.transform.position - editor.activeScene()->worldPosition(editor.selected));
@@ -235,6 +238,9 @@ public:
                                  camera.transform.right(), camera.transform.up(),
                                  distance * 0.0016f);
             }
+        }
+        if (!input.mouseDown(MouseButton::Left) && wasLeftDown_ && dragging_) {
+            editor.endTransaction(); // whole drag = one undo step
         }
         if (!input.mouseDown(MouseButton::Left) && wasLeftDown_ && !dragging_ && app) {
             const Extent size = app->windowSize();
@@ -361,7 +367,7 @@ int main(int argc, char** argv) {
             }
             log::info("Camera: WASD+QE move, hold Right Mouse to look, wheel dolly, Shift fast");
             log::info("Editor: Left click select, drag to move/rotate/scale (1/2/3), X/Y/Z axis, "
-                      "F focus, C/V create cube/sphere, Ctrl+D duplicate, Delete removes");
+                      "F focus, C/V create cube/sphere, Ctrl+D duplicate, Delete removes, Ctrl+Z/Y undo/redo");
             log::info("View: Tab play/stop (snapshot), P pause/resume, G grid, F1 wireframe, F2 screenshot, H hierarchy+stats");
             log::info("Simulation: Space pause, N step, Up/Down speed, R reset, Esc quit");
             application.run(experiment);

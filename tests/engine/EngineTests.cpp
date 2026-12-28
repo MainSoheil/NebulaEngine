@@ -2,6 +2,7 @@
 // Everything here runs without a window or GPU.
 #include "nebula/core/Log.hpp"
 #include "nebula/editor/Editor.hpp"
+#include "nebula/editor/Gizmo.hpp"
 #include "nebula/renderer/Frustum.hpp"
 #include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
@@ -136,10 +137,11 @@ void editorOperations() {
     editor.nudgeSelected({1.0f, 5.0f, 5.0f}); // axis constraint keeps only X
     CHECK(nearVec(cube.transform.position, {1.0f, 0.0f, 0.0f}));
 
+    editor.snapEnabled = true;
     editor.snapStep = 0.5f;
     editor.setSelectedPosition({1.24f, 0.0f, 0.0f});
     CHECK(near(cube.transform.position.x, 1.0f));
-    editor.snapStep = 0.0f;
+    editor.snapEnabled = false;
 
     Entity* copy = editor.duplicateSelected();
     CHECK(copy != nullptr && scene.size() == 2);
@@ -366,8 +368,175 @@ void logHistory() {
     const auto entries = log::history();
     CHECK(entries.size() == 2);
     CHECK(entries[0].message == "hello 42");
+    CHECK(entries[0].timestamp.size() == 8); // HH:MM:SS for the editor console
+    CHECK(entries[1].sequence > entries[0].sequence);
     CHECK(log::countAtLeast(log::Level::Warning) == 1);
     log::clearHistory();
+}
+
+void gizmoMaths() {
+    using namespace gizmo;
+    const glm::quat identity{1.0f, 0.0f, 0.0f, 0.0f};
+    CHECK(nearVec(axisDirection(GizmoAxis::X, identity, GizmoSpace::World), {1, 0, 0}));
+    // Local X of an entity yawed 90 degrees points along world -Z.
+    Transform yawed;
+    yawed.setEulerDegrees({0.0f, 90.0f, 0.0f});
+    CHECK(nearVec(axisDirection(GizmoAxis::X, yawed.rotation, GizmoSpace::Local),
+                  {0, 0, -1}, 1e-3f));
+    CHECK(nearVec(axisDirection(GizmoAxis::X, yawed.rotation, GizmoSpace::World), {1, 0, 0}));
+
+    CHECK(near(snapValue(1.13f, 0.25f), 1.25f));
+    CHECK(near(snapValue(1.13f, 0.0f), 1.13f));
+
+    // Camera looking down -Z: world X is screen-right, world Y is screen-up
+    // (negative screen y), world Z points at the camera and cannot be dragged.
+    const glm::vec3 right{1, 0, 0};
+    const glm::vec3 up{0, 1, 0};
+    CHECK(nearVec(glm::vec3{screenDirection({1, 0, 0}, right, up), 0}, {1, 0, 0}));
+    CHECK(near(screenDirection({0, 1, 0}, right, up).y, -1.0f));
+    const auto amount = dragAmount({100.0f, 0.0f}, screenDirection({1, 0, 0}, right, up), 0.01f);
+    CHECK(amount && near(*amount, 1.0f));
+    CHECK(!dragAmount({100.0f, 0.0f}, screenDirection({0, 0, 1}, right, up), 0.01f));
+
+    // Hit-testing picks the nearest handle within the threshold only.
+    const std::array<glm::vec2, 3> ends{glm::vec2{100, 0}, glm::vec2{0, -100}, glm::vec2{-70, 70}};
+    CHECK(hitTestAxis({50, 3}, {0, 0}, ends, 8.0f) == GizmoAxis::X);
+    CHECK(hitTestAxis({2, -50}, {0, 0}, ends, 8.0f) == GizmoAxis::Y);
+    CHECK(hitTestAxis({50, 50}, {0, 0}, ends, 8.0f) == GizmoAxis::None);
+    CHECK(near(distancePointToSegment({50, 10}, {0, 0}, {100, 0}), 10.0f));
+
+    // World translation snaps the resulting coordinate onto the grid.
+    const glm::vec3 moved = applyTranslation({0.1f, 0, 0}, GizmoAxis::X, 0.3f, identity,
+                                             GizmoSpace::World, 0.25f);
+    CHECK(near(moved.x, 0.5f));
+    // Local translation follows the entity rotation and snaps distance.
+    const glm::vec3 localMoved = applyTranslation({0, 0, 0}, GizmoAxis::X, 1.13f,
+                                                  yawed.rotation, GizmoSpace::Local, 0.25f);
+    CHECK(nearVec(localMoved, {0, 0, -1.25f}, 1e-3f));
+
+    // Rotation snapping: 20 degrees with a 15-degree step lands on 15.
+    const glm::quat rotated = applyRotation(identity, GizmoAxis::Y, 20.0f, GizmoSpace::World, 15.0f);
+    Transform check;
+    check.rotation = rotated;
+    CHECK(near(check.eulerDegrees().y, 15.0f, 0.1f));
+
+    // Scale: one axis only, snapped, never below the floor.
+    const glm::vec3 scaled = applyScale({1, 2, 1}, GizmoAxis::Y, 1.13f, 0.1f);
+    CHECK(nearVec(scaled, {1, 2.3f, 1}, 1e-3f));
+    CHECK(applyScale({1, 1, 1}, GizmoAxis::None, 0.0f, 0.0f).x >= 0.001f);
+}
+
+void undoRedo() {
+    Scene scene;
+    Editor editor;
+    editor.scene = &scene;
+    Entity* cube = editor.createPrimitive("Cube");
+    CHECK(cube != nullptr);
+    const EntityId cubeId = cube->id;
+    CHECK(editor.canUndo());
+    CHECK(editor.undo()); // un-create
+    CHECK(scene.size() == 0);
+    CHECK(editor.redo());
+    CHECK(scene.size() == 1);
+    CHECK(scene.find(cubeId) != nullptr); // ids survive undo/redo
+
+    // Transform, material, rename, reparent, delete all undo cleanly.
+    editor.select(cubeId);
+    editor.setSelectedPosition({3, 0, 0});
+    CHECK(near(scene.find(cubeId)->transform.position.x, 3.0f));
+    CHECK(editor.undo());
+    CHECK(!near(scene.find(cubeId)->transform.position.x, 3.0f));
+    CHECK(editor.redo());
+    CHECK(near(scene.find(cubeId)->transform.position.x, 3.0f));
+
+    Material material = scene.find(cubeId)->material;
+    material.roughness = 0.11f;
+    editor.setMaterial(cubeId, material);
+    CHECK(near(scene.find(cubeId)->material.roughness, 0.11f));
+    CHECK(editor.undo());
+    CHECK(!near(scene.find(cubeId)->material.roughness, 0.11f));
+
+    CHECK(editor.renameEntity(cubeId, "Hero Cube"));
+    CHECK(scene.find(cubeId)->name == "Hero Cube");
+    CHECK(editor.undo());
+    CHECK(scene.find(cubeId)->name != "Hero Cube");
+
+    Entity* parent = editor.createEntity("Parent");
+    const EntityId parentId = parent->id;
+    CHECK(editor.reparent(cubeId, parentId));
+    CHECK(scene.find(cubeId)->parent == parentId);
+    CHECK(!editor.reparent(parentId, cubeId)); // cycle refused, no history entry
+    CHECK(editor.undo());                      // undoes the reparent, not the refusal
+    CHECK(scene.find(cubeId)->parent == kNoEntity);
+    CHECK(editor.redo());
+    CHECK(scene.find(cubeId)->parent == parentId);
+
+    // Deleting a parent deletes the subtree; undo restores both.
+    CHECK(editor.deleteEntity(parentId));
+    CHECK(scene.size() == 0);
+    CHECK(editor.undo());
+    CHECK(scene.size() == 2);
+    CHECK(scene.find(cubeId) != nullptr && scene.find(parentId) != nullptr);
+
+    // A new edit clears the redo stack.
+    CHECK(editor.undo()); // undo reparent again
+    CHECK(editor.canRedo());
+    editor.createPrimitive("Sphere");
+    CHECK(!editor.canRedo());
+
+    // Transactions coalesce a drag into one undo step.
+    const EntityId sphereId = editor.selected;
+    editor.beginTransaction("Drag sphere");
+    for (int i = 1; i <= 10; ++i) editor.setSelectedPosition({static_cast<float>(i), 0, 0});
+    editor.endTransaction();
+    CHECK(near(scene.find(sphereId)->transform.position.x, 10.0f));
+    CHECK(editor.undoLabel() == "Drag sphere");
+    CHECK(editor.undo());
+    CHECK(!near(scene.find(sphereId)->transform.position.x, 10.0f));
+
+    // Undo is refused while playing; authored scene stays put.
+    CHECK(editor.play());
+    CHECK(!editor.undo());
+    CHECK(editor.stop());
+    editor.clearHistory();
+    CHECK(!editor.canUndo() && !editor.canRedo());
+}
+
+void gizmoDragSession() {
+    Scene scene;
+    Editor editor;
+    editor.scene = &scene;
+    Entity* cube = editor.createPrimitive("Cube");
+    cube->transform.position = {0, 0, 0};
+    const EntityId cubeId = cube->id; // undo replaces the scene; never keep the pointer
+    editor.select(cubeId);
+    editor.clearHistory();
+    editor.snapEnabled = true;
+    editor.snapStep = 0.25f;
+    editor.gizmoMode = GizmoMode::Translate;
+    // Camera looking down -Z, 0.01 world units per pixel: a 130px drag
+    // along X is 1.3m, snapped to 1.25m, as ONE undo step.
+    CHECK(editor.beginGizmoDrag(GizmoAxis::X));
+    editor.applyGizmoDrag({60, 0}, {1, 0, 0}, {0, 1, 0}, 0.01f);
+    editor.applyGizmoDrag({130, 0}, {1, 0, 0}, {0, 1, 0}, 0.01f);
+    editor.endGizmoDrag();
+    CHECK(near(scene.find(cubeId)->transform.position.x, 1.25f));
+    CHECK(editor.undo());
+    CHECK(near(scene.find(cubeId)->transform.position.x, 0.0f));
+    CHECK(editor.redo());
+    CHECK(near(scene.find(cubeId)->transform.position.x, 1.25f));
+
+    // Local-space drag follows the entity rotation.
+    editor.snapEnabled = false;
+    scene.find(cubeId)->transform.setEulerDegrees({0, 90, 0});
+    scene.find(cubeId)->transform.position = {0, 0, 0};
+    editor.gizmoSpace = GizmoSpace::Local;
+    CHECK(editor.beginGizmoDrag(GizmoAxis::X));
+    editor.applyGizmoDrag({100, 0}, {1, 0, 0}, {0, 1, 0}, 0.01f);
+    editor.endGizmoDrag();
+    // Local X points along world -Z, which is screen-invisible from this
+    // camera, so the drag is a no-op rather than a wrong-axis move.
+    CHECK(nearVec(scene.find(cubeId)->transform.position, {0, 0, 0}, 1e-3f));
 }
 
 } // namespace
@@ -385,6 +554,9 @@ int main() {
     textureBasics();
     materialTextureSerialization();
     logHistory();
+    gizmoMaths();
+    undoRedo();
+    gizmoDragSession();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

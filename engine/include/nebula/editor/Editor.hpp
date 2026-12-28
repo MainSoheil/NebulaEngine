@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nebula/editor/Gizmo.hpp"
 #include "nebula/scene/Scene.hpp"
 
 #include <glm/vec2.hpp>
@@ -11,8 +12,6 @@
 
 namespace nebula {
 
-enum class GizmoMode { Translate, Rotate, Scale };
-enum class GizmoAxis { None, X, Y, Z };
 enum class RuntimeState { Editing, Playing, Paused };
 
 // Editor logic with no rendering of its own: selection, hierarchy operations,
@@ -31,7 +30,11 @@ public:
     RuntimeState runtime = RuntimeState::Editing;
     bool wireframe = false;
     bool showGrid = true;
-    float snapStep = 0.0f; // metres / degrees; 0 = snapping off
+    GizmoSpace gizmoSpace = GizmoSpace::World;
+    bool snapEnabled = false;
+    float snapStep = 0.25f;          // translation grid, metres
+    float rotationSnapDegrees = 15.0f;
+    float scaleSnapStep = 0.1f;
 
     // --- edit/play isolation -------------------------------------------------
     // play() snapshots the authored scene; fixedUpdate/simulation must mutate
@@ -61,22 +64,60 @@ public:
     }
 
     [[nodiscard]] Entity* selectedEntity();
+    [[nodiscard]] const Entity* selectedEntity() const;
     void select(EntityId id) { selected = id; }
 
     // Hierarchy operations (the hierarchy panel's buttons, in code form).
+    // Every mutation records an undo entry (see below) and is refused
+    // while playing/paused.
+    Entity* createEntity(const std::string& name, EntityId parent = kNoEntity);
     Entity* createPrimitive(const std::string& primitive);
     Entity* createLight(LightType type);
+    Entity* duplicateEntity(EntityId id);
     Entity* duplicateSelected();
+    bool deleteEntity(EntityId id); // deletes the subtree
     bool deleteSelected();
+    bool renameEntity(EntityId id, const std::string& name);
     bool renameSelected(const std::string& name);
+    bool reparent(EntityId id, EntityId newParent); // false if it would cycle
     // Indented "name (id)" lines for a hierarchy view or console dump.
     [[nodiscard]] std::vector<std::string> hierarchyLines() const;
 
-    // Inspector edits, applied to the selection.
+    // Inspector edits. The *Selected forms are convenience wrappers.
+    void setTransform(EntityId id, const Transform& transform);
+    void setMaterial(EntityId id, const Material& material);
+    void setLight(EntityId id, std::optional<Light> light);
+    void setMesh(EntityId id, MeshPtr mesh);
+    void setVisible(EntityId id, bool visible);
     void setSelectedPosition(glm::vec3 position);
     void setSelectedEulerDegrees(glm::vec3 degrees);
     void setSelectedScale(glm::vec3 scale);
     void nudgeSelected(glm::vec3 delta); // respects gizmo axis + snapping
+
+    // --- undo/redo -----------------------------------------------------------
+    // Snapshot history: each entry is a copy of the authored scene (mesh and
+    // texture data are shared pointers, so a snapshot is cheap) plus the
+    // selection. Restoring one therefore undoes any editor operation —
+    // create, delete (subtree included), duplicate, rename, reparent,
+    // transform, material and light edits — with one mechanism instead of
+    // an inverse operation per edit kind. Cap: 100 entries.
+    //
+    // Continuous edits (inspector drags, gizmo drags) wrap themselves in a
+    // transaction so a whole drag is one undo step:
+    //   editor.beginTransaction("Move Cube"); ...edits...; editor.endTransaction();
+    // Mutations outside a transaction record their own entry. Direct field
+    // writes inside a transaction must call noteMutation() so the entry is
+    // kept; the setter methods above do it for you.
+    void beginTransaction(std::string label);
+    void endTransaction();
+    void noteMutation();
+    bool undo();
+    bool redo();
+    [[nodiscard]] bool canUndo() const { return !undoStack_.empty(); }
+    [[nodiscard]] bool canRedo() const { return !redoStack_.empty(); }
+    [[nodiscard]] std::string undoLabel() const;
+    [[nodiscard]] std::string redoLabel() const;
+    void clearHistory(); // e.g. after loading a scene
 
     // Picking: ndc is mouse position in [-1, 1] with +Y up. Returns the
     // nearest entity whose world bounding sphere the ray passes through.
@@ -88,14 +129,42 @@ public:
     // for translate with no axis). cameraRight/Up come from the editor camera.
     void gizmoDrag(glm::vec2 mouseDeltaPixels, glm::vec3 cameraRight, glm::vec3 cameraUp,
                    float worldPerPixel);
+    // Session form used by the visual gizmo: capture the start transform,
+    // then feed the *total* mouse delta since drag start. Snapping applies
+    // to the result, so handles land on exact grid values. One undo entry
+    // for the whole drag. Returns false when there is nothing to drag.
+    bool beginGizmoDrag(GizmoAxis axis);
+    void applyGizmoDrag(glm::vec2 totalMouseDeltaPixels, glm::vec3 cameraRight,
+                        glm::vec3 cameraUp, float worldPerPixel);
+    void endGizmoDrag();
+    [[nodiscard]] bool gizmoDragging() const { return gizmoDrag_.active; }
 
     void focusCameraOnSelected(float distance = 6.0f);
 
 private:
+    struct HistoryEntry {
+        Scene scene;
+        EntityId selected = kNoEntity;
+        std::string label;
+    };
+    struct GizmoDrag {
+        bool active = false;
+        GizmoAxis axis = GizmoAxis::None;
+        Transform start;
+    };
     [[nodiscard]] float snap(float value) const;
     [[nodiscard]] bool refuseMutation(const char* operation) const;
+    // Record the pre-mutation state. Inside a transaction this only flags
+    // that the transaction changed something.
+    void recordHistory(const std::string& label);
+    void pushHistory(std::vector<HistoryEntry>& stack, HistoryEntry entry);
     std::optional<Scene> runtimeScene_;
     bool stepRequested_ = false;
+    std::vector<HistoryEntry> undoStack_;
+    std::vector<HistoryEntry> redoStack_;
+    std::optional<HistoryEntry> transaction_;
+    bool transactionDirty_ = false;
+    GizmoDrag gizmoDrag_;
 };
 
 } // namespace nebula
