@@ -16,6 +16,7 @@ public:
     VulkanContext(const Window& window, bool validation,
                   std::atomic<std::uint32_t>* validationErrors);
 
+    [[nodiscard]] const vk::raii::Instance& instance() const { return instance_; }
     [[nodiscard]] const vk::raii::PhysicalDevice& physicalDevice() const { return physicalDevice_; }
     [[nodiscard]] const vk::raii::Device& device() const { return device_; }
     [[nodiscard]] const vk::raii::Queue& queue() const { return queue_; }
@@ -24,6 +25,21 @@ public:
     // 0 when the GPU lacks sampler anisotropy; renderer clamps its request.
     [[nodiscard]] float maxAnisotropy() const { return maxAnisotropy_; }
     [[nodiscard]] const vk::raii::SurfaceKHR& surface() const { return surface_; }
+    // VK_KHR_dynamic_rendering enabled on the device when the GPU offers it.
+    // Core Vulkan 1.3 already has dynamic rendering; the extension name is
+    // what makes the vkCmdBeginRenderingKHR entry points exist, which the
+    // Dear ImGui Vulkan backend loads. False is not fatal: the editor layer
+    // falls back to the core entry points.
+    [[nodiscard]] bool dynamicRenderingExtension() const { return dynamicRenderingExtension_; }
+    // GPU timestamp support on the graphics queue. timestampValidBits == 0
+    // means the queue cannot timestamp at all; otherwise only that many low
+    // bits of a timestamp value are meaningful. timestampPeriod is
+    // nanoseconds per tick.
+    [[nodiscard]] std::uint32_t timestampValidBits() const { return timestampValidBits_; }
+    [[nodiscard]] float timestampPeriod() const { return timestampPeriod_; }
+    [[nodiscard]] bool timestampSupported() const {
+        return timestampValidBits_ > 0 && timestampPeriod_ > 0.0f;
+    }
 
 private:
     void createInstance(bool validation, std::atomic<std::uint32_t>* validationErrors);
@@ -41,6 +57,9 @@ private:
     std::uint32_t queueFamily_ = 0;
     bool fillModeNonSolid_ = false;
     float maxAnisotropy_ = 0.0f;
+    bool dynamicRenderingExtension_ = false;
+    std::uint32_t timestampValidBits_ = 0;
+    float timestampPeriod_ = 0.0f;
 };
 
 } // namespace nebula

@@ -4,6 +4,7 @@
 
 #include <vulkan/vulkan_raii.hpp>
 
+#include <cstdint>
 #include <vector>
 
 namespace nebula {
@@ -21,6 +22,9 @@ public:
     [[nodiscard]] const vk::raii::SwapchainKHR& handle() const { return handle_; }
     [[nodiscard]] vk::Extent2D extent() const { return extent_; }
     [[nodiscard]] vk::Format format() const { return format_; }
+    [[nodiscard]] std::uint32_t imageCount() const {
+        return static_cast<std::uint32_t>(images_.size());
+    }
     [[nodiscard]] bool screenshotSupported() const { return screenshotSupported_; }
     [[nodiscard]] vk::Image image(std::uint32_t i) const { return images_[i]; }
     [[nodiscard]] vk::ImageView view(std::uint32_t i) const { return *views_[i]; }

@@ -109,6 +109,9 @@ Window::~Window() {
 void Window::pollEvents(Input& input) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        // The editor's ImGui backend sees every raw event, before our own
+        // translation; it decides for itself what it captures.
+        if (eventCallback_) eventCallback_(&event);
         switch (event.type) {
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -160,6 +163,20 @@ Extent Window::windowSize() const {
     int height = 0;
     SDL_GetWindowSize(window_, &width, &height);
     return {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
+}
+
+float Window::displayScale() const {
+    const float scale = SDL_GetWindowDisplayScale(window_);
+    if (scale > 0.0f) return scale;
+    // Fallback: pixels per window unit. Either axis works; use the larger
+    // extent so a zero height cannot hide a real scale.
+    const Extent pixels = pixelSize();
+    const Extent units = windowSize();
+    if (units.width > 0 && pixels.width > 0)
+        return static_cast<float>(pixels.width) / static_cast<float>(units.width);
+    if (units.height > 0 && pixels.height > 0)
+        return static_cast<float>(pixels.height) / static_cast<float>(units.height);
+    return 1.0f;
 }
 
 void Window::setRelativeMouse(bool enabled) {

@@ -6,6 +6,7 @@ add_library(nebula_engine STATIC
     src/core/FixedTimestep.cpp
     src/core/Log.cpp
     src/editor/Editor.cpp
+    src/editor/Gizmo.cpp
     src/platform/sdl/VulkanBridge.cpp
     src/platform/sdl/Window.cpp
     src/renderer/Frustum.cpp
@@ -32,5 +33,12 @@ target_link_libraries(nebula_engine
     PUBLIC  nebula_glm
     PRIVATE SDL3::SDL3 nebula_vulkan
 )
+
+if(NEBULA_BUILD_EDITOR)
+    # The ImGui integration (EditorUi) is part of the engine only when the
+    # editor is built; without it the engine has no ImGui dependency at all.
+    target_sources(nebula_engine PRIVATE src/editor/ImGuiLayer.cpp)
+    target_link_libraries(nebula_engine PRIVATE nebula_imgui)
+endif()
 
 nebula_set_warnings(nebula_engine)

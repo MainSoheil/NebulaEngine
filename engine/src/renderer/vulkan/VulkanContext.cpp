@@ -214,7 +214,30 @@ void VulkanContext::createDevice() {
     vk::PhysicalDeviceFeatures features{};
     features.samplerAnisotropy = anisotropy ? vk::True : vk::False;
     features.fillModeNonSolid = fillModeNonSolid_ ? vk::True : vk::False;
-    const std::array extensions{vk::KHRSwapchainExtensionName};
+
+    // Query timestamp support on the queue we will submit to: the renderer
+    // measures GPU frame time with timestamp queries when this allows it.
+    timestampValidBits_ =
+        physicalDevice_.getQueueFamilyProperties()[queueFamily_].timestampValidBits;
+    timestampPeriod_ = physicalDevice_.getProperties().limits.timestampPeriod;
+    log::info("GPU timestamps: {} valid bits, {:.1f} ns/tick", timestampValidBits_,
+              timestampPeriod_);
+
+    // Enable VK_KHR_dynamic_rendering when offered (see VulkanContext.hpp):
+    // the feature itself is already on through the Vulkan 1.3 feature struct
+    // above, the extension additionally exposes the KHR-suffixed entry
+    // points the ImGui backend loads. Absence is logged, not fatal.
+    const auto available = physicalDevice_.enumerateDeviceExtensionProperties();
+    dynamicRenderingExtension_ = std::ranges::any_of(available, [](const auto& e) {
+        return std::string_view{e.extensionName} == vk::KHRDynamicRenderingExtensionName;
+    });
+    std::vector<const char*> extensions{vk::KHRSwapchainExtensionName};
+    if (dynamicRenderingExtension_) {
+        extensions.push_back(vk::KHRDynamicRenderingExtensionName);
+    } else {
+        log::warn("VK_KHR_dynamic_rendering not offered by this GPU; the editor "
+                  "will use the core Vulkan 1.3 entry points instead");
+    }
 
     device_ = vk::raii::Device(
         physicalDevice_,

@@ -10,6 +10,7 @@
 namespace nebula {
 
 class Window;
+class EditorUi; // editor layer; reaches Impl through friendship, below
 
 struct RendererConfig {
 #ifdef NDEBUG
@@ -32,6 +33,13 @@ struct RenderStats {
     std::uint32_t culledItems = 0;   // skipped by frustum culling
     std::uint32_t activeLights = 0;
     std::size_t loadedMeshes = 0;    // GPU mesh cache size
+    std::size_t meshBytes = 0;       // approximate GPU vertex+index memory
+    // Measured with Vulkan timestamp queries around the recorded frame.
+    // gpuTimeAvailable is false when the queue family cannot timestamp;
+    // gpuFrameMs is then meaningless and must be shown as unavailable,
+    // never as an estimate.
+    bool gpuTimeAvailable = false;
+    float gpuFrameMs = 0.0f;
     std::size_t loadedTextures = 0;  // GPU texture cache size (incl. fallbacks)
     std::size_t textureBytes = 0;    // approximate GPU texture memory (with mips)
     std::uint32_t viewportWidth = 0;
@@ -52,6 +60,7 @@ public:
     void requestScreenshot(std::string path);
 
 private:
+    friend class EditorUi;
     struct Impl; // Vulkan lives entirely behind this pointer
     std::unique_ptr<Impl> impl_;
 };
