@@ -2,6 +2,7 @@
 // The editor logic itself lives in nebula/editor/Editor.hpp and is shared with
 // the future ImGui panels; this file only translates input into editor calls.
 
+#include "nebula/assets/ModelImporter.hpp"
 #include "nebula/core/Application.hpp"
 #include "nebula/core/Experiment.hpp"
 #include "nebula/core/Log.hpp"
@@ -398,6 +399,7 @@ int main(int argc, char** argv) {
         ApplicationConfig config;
         config.renderer.validationErrors = &validationErrors;
         std::string scenePath;
+        std::string modelPath;
         std::string screenshotPath;
         bool postOverridden = false;
         ToneMapping toneMapping = ToneMapping::ACES;
@@ -406,6 +408,7 @@ int main(int argc, char** argv) {
         // --frames N      run N frames and exit (smoke test)
         // --screenshot P  save the first frame as a PPM image
         // --scene P       load a .nebula scene file instead of the demo
+        // --model P       import a glTF/GLB model into the scene at the origin
         // --exposure X    override exposure (tone mapping input multiplier)
         // --tonemap M     override tone mapping: aces | reinhard | none
         for (int i = 1; i < argc; ++i) {
@@ -419,6 +422,8 @@ int main(int argc, char** argv) {
                 screenshotPath = value;
             } else if (argument == "--scene") {
                 scenePath = value;
+            } else if (argument == "--model") {
+                modelPath = value;
             } else if (argument == "--exposure") {
                 ok = std::from_chars(value.data(), value.data() + value.size(), exposure).ec ==
                      std::errc{};
@@ -434,8 +439,8 @@ int main(int argc, char** argv) {
             }
             if (!ok) {
                 std::fputs("Usage: nebula_sandbox [--frames N] [--screenshot path.ppm] "
-                           "[--scene path.nebula] [--exposure X] "
-                           "[--tonemap aces|reinhard|none]\n",
+                           "[--scene path.nebula] [--model path.gltf|path.glb] "
+                           "[--exposure X] [--tonemap aces|reinhard|none]\n",
                            stderr);
                 return 1;
             }
@@ -455,6 +460,18 @@ int main(int argc, char** argv) {
                 experiment.editor.scene = &experiment.scene;
                 log::info("Loaded scene '{}' ({} entities)", experiment.scene.name,
                           experiment.scene.size());
+            }
+            if (!modelPath.empty()) {
+                // Import into the demo scene (or the --scene scene, if one
+                // was loaded) at the origin. A failure throws like a failed
+                // --scene load: caught below, logged as Fatal, exit 1.
+                // Importer warnings are already logged by importModel; the
+                // report line carries the counts.
+                const ImportReport report = importModel(experiment.scene, modelPath);
+                log::info("Imported model '{}' at the origin: {} entities, {} meshes, "
+                          "{} materials, {} textures, {} warning(s)",
+                          modelPath, report.entitiesCreated, report.meshes, report.materials,
+                          report.textures, report.warnings.size());
             }
             log::info("Camera: WASD+QE move, hold Right Mouse to look, wheel dolly, Shift fast");
             log::info("Editor: Left click select, drag to move/rotate/scale (1/2/3), X/Y/Z axis, "

@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <limits>
+#include <utility>
 
 namespace nebula {
 namespace {
@@ -198,6 +200,44 @@ Entity* Editor::createLight(LightType type) {
     Entity& entity = scene->createLight(name, light, at);
     selected = entity.id;
     return &entity;
+}
+
+std::optional<ImportReport> Editor::importModel(const std::string& path, EntityId parent) {
+    if (!scene || refuseMutation("import model")) return std::nullopt;
+    if (parent != kNoEntity && !scene->find(parent)) {
+        log::error("Editor: import model '{}' refused: parent entity {} does not exist", path,
+                   parent);
+        return std::nullopt;
+    }
+    // Snapshot first: the importer is atomic-ish, but the editor does not
+    // rely on that -- any failure rolls the authored scene and selection
+    // back to exactly this state, and on success this same snapshot becomes
+    // the undo entry (recordHistory() would snapshot the post-import scene,
+    // which is why the entry is pushed directly here). Inside a transaction
+    // the import just marks the transaction dirty, like every other edit.
+    Scene before = *scene;
+    const EntityId beforeSelected = selected;
+    ImportReport report;
+    try {
+        report = nebula::importModel(*scene, path, parent);
+    } catch (const std::exception& e) {
+        *scene = std::move(before);
+        selected = beforeSelected;
+        log::error("Editor: import model '{}' failed: {}", path, e.what());
+        return std::nullopt;
+    }
+    if (transaction_) {
+        transactionDirty_ = true;
+    } else {
+        pushHistory(undoStack_, HistoryEntry{std::move(before), beforeSelected, "Import model"});
+        redoStack_.clear();
+    }
+    selected = report.root;
+    log::info("Editor: imported model '{}': {} entities, {} meshes, {} materials, "
+              "{} textures, {} warning(s)",
+              path, report.entitiesCreated, report.meshes, report.materials, report.textures,
+              report.warnings.size());
+    return report;
 }
 
 Entity* Editor::duplicateEntity(EntityId id) {

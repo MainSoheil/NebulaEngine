@@ -105,7 +105,12 @@ struct PushConstants {
     glm::mat4 model{1.0f};
     glm::vec4 albedo{1.0f};
     glm::vec4 emissive{0.0f};
-    glm::vec4 params{0.0f};   // roughness, metallic, unlit, selected
+    // roughness, metallic, flags, alphaCutoff. Flags is a bitfield packed
+    // into a float (exact for small integers): bit0 = unlit, bit1 =
+    // selected, bit2 = alpha-mask (discard below alphaCutoff). Packing the
+    // booleans is what frees the fourth slot for the cutoff inside the
+    // 128-byte limit; mesh.frag decodes the same bits.
+    glm::vec4 params{0.0f};
     glm::vec4 uvParams{1.0f, 1.0f, 1.0f, 1.0f}; // uv scale, normal scale, AO strength
 };
 static_assert(sizeof(PushConstants) == 128);
@@ -722,8 +727,9 @@ struct Renderer::Impl {
     // attachments, back-face culling with the same negative-viewport
     // winding convention as the mesh pass. Hardware depth bias stays off;
     // bias lives in the sampling shader (depth + normal bias), where the
-    // light angle is known. Alpha-tested/transparent casters are excluded
-    // by the draw list, which is why no fragment shader is needed.
+    // light angle is known. Blend casters are excluded by the draw list
+    // and Mask casters render solid (see castsShadow), which is why no
+    // fragment shader is needed here yet.
     vk::raii::Pipeline makeShadowPipeline() {
         const auto vertexModule = shaderModule(kShadowVertSpv, sizeof(kShadowVertSpv));
         const vk::PipelineShaderStageCreateInfo stage{
@@ -792,6 +798,14 @@ struct Renderer::Impl {
         opaquePipeline = makePipeline(sceneFormat, vk::PrimitiveTopology::eTriangleList,
                                       vk::PolygonMode::eFill, false, true,
                                       vk::CullModeFlagBits::eBack);
+        // Double-sided opaque/mask materials (glTF doubleSided: foliage,
+        // cloth, thin shells): identical to opaque except back faces are
+        // rasterised instead of culled; mesh.frag flips their normals.
+        // Blend materials need no variant -- the transparent pipeline
+        // already culls nothing.
+        opaqueDoubleSidedPipeline = makePipeline(
+            sceneFormat, vk::PrimitiveTopology::eTriangleList, vk::PolygonMode::eFill, false,
+            true, vk::CullModeFlagBits::eNone);
         transparentPipeline = makePipeline(sceneFormat, vk::PrimitiveTopology::eTriangleList,
                                            vk::PolygonMode::eFill, true, false,
                                            vk::CullModeFlagBits::eNone);
@@ -1245,11 +1259,15 @@ struct Renderer::Impl {
     void waitIdle() { context.device().waitIdle(); }
 
     // Which items cast shadows: opaque triangle meshes. Transparent items
-    // are excluded (no alpha-tested shadow support yet -- a glass cube
-    // casting a solid shadow would be worse than none), and so are unlit
-    // items and line lists, which is how editor helpers (grid, axes,
-    // selection marker) stay out of the shadow map. Opaque materials with
-    // an alpha map cast as solid; that is the documented alpha-test limit.
+    // are excluded via isTransparent() -- Blend materials and legacy-alpha
+    // materials cast nothing (a glass cube casting a solid shadow would be
+    // worse than none) -- and so are unlit items and line lists, which is
+    // how editor helpers (grid, axes, selection marker) stay out of the
+    // shadow map. Mask materials are NOT transparent, so they cast, but
+    // the depth-only shadow pass has no fragment shader to alpha-test
+    // with: a cut-out leaf card casts its full quad. That solid-caster
+    // limit is documented rather than hidden; alpha-tested shadow
+    // casters would need a shadow fragment shader sampling the base map.
     static bool castsShadow(const DrawItem& item) {
         return item.mesh && !item.mesh->vertices.empty() &&
                item.mesh->topology == Topology::TriangleList &&
@@ -1464,6 +1482,9 @@ struct Renderer::Impl {
         for (const DrawItem& item : data.items) {
             if (!castsShadow(item)) continue;
             const GpuMesh& gpu = gpuMesh(item.mesh); // uploaded in prepareUploads
+            // Only the model matrix is read (shadow.vert declares nothing
+            // else); params flags/alphaCutoff stay at their 0 defaults, so
+            // even Mask casters are solid here -- see castsShadow.
             const PushConstants push{.model = item.model};
             commands.pushConstants<PushConstants>(
                 *pipelineLayout,
@@ -1692,21 +1713,33 @@ struct Renderer::Impl {
         const auto draw = [&](const DrawItem& item) {
             const GpuMesh& gpu = gpuMesh(item.mesh);
             const bool lines = item.mesh->topology == Topology::LineList;
+            // Pipeline choice: lines and wireframe keep their debug
+            // pipelines; transparent (Blend, or legacy alpha) blends with
+            // no culling; opaque/mask double-sided materials get the
+            // cull-none opaque variant; everything else is plain opaque.
+            // Mask materials land in the opaque queues because
+            // isTransparent() is false for them -- they depth-write and
+            // discard in the shader instead of blending.
             const vk::raii::Pipeline& pipeline =
                 lines ? linePipeline
                 : data.wireframe && *wireframePipeline ? wireframePipeline
                 : item.material.isTransparent() ? transparentPipeline
-                                                  : opaquePipeline;
+                : item.material.doubleSided ? opaqueDoubleSidedPipeline
+                                              : opaquePipeline;
             commands.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
             commands.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipelineLayout, 1,
                                         materialSet(item.material), nullptr);
+            // Flags bitfield for mesh.frag: 1 = unlit, 2 = selected,
+            // 4 = alpha-mask (params.w then carries the cutoff).
+            const float flags = (item.material.unlit ? 1.0f : 0.0f) +
+                                (item.selected ? 2.0f : 0.0f) +
+                                (item.material.alphaMode == AlphaMode::Mask ? 4.0f : 0.0f);
             const PushConstants push{.model = item.model,
                                      .albedo = item.material.albedo,
                                      .emissive = {item.material.emissive,
                                                   item.material.emissiveIntensity},
                                      .params = {item.material.roughness, item.material.metallic,
-                                                item.material.unlit ? 1.0f : 0.0f,
-                                                item.selected ? 1.0f : 0.0f},
+                                                flags, item.material.alphaCutoff},
                                      .uvParams = {item.material.uvScale.x, item.material.uvScale.y,
                                                   item.material.normalScale,
                                                   item.material.aoStrength}};
@@ -2087,6 +2120,7 @@ struct Renderer::Impl {
     bool hdrLinearFilter = false;
     bool shadowLinearFilter = false;
     vk::raii::Pipeline opaquePipeline{nullptr};
+    vk::raii::Pipeline opaqueDoubleSidedPipeline{nullptr}; // opaque/mask + doubleSided
     vk::raii::Pipeline transparentPipeline{nullptr};
     vk::raii::Pipeline wireframePipeline{nullptr};
     vk::raii::Pipeline linePipeline{nullptr};

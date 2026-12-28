@@ -1,10 +1,12 @@
 #include "nebula/scene/SceneSerializer.hpp"
 
+#include "nebula/assets/ModelImporter.hpp"
 #include "nebula/core/Log.hpp"
 #include "nebula/renderer/Texture.hpp"
 
 #include <format>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -101,6 +103,66 @@ const char* toneMappingName(ToneMapping mode) {
     return "aces";
 }
 
+const char* alphaModeName(AlphaMode mode) {
+    switch (mode) {
+    case AlphaMode::Opaque: return "opaque";
+    case AlphaMode::Mask: return "mask";
+    case AlphaMode::Blend: return "blend";
+    }
+    return "opaque";
+}
+
+// Models referenced by a scene file, imported once per distinct path into
+// a throwaway scene that primitive entities copy their mesh/material from.
+// A failed import is cached too (scene stays empty), so a missing model
+// warns once, not once per entity that referenced it.
+struct CachedModel {
+    std::optional<Scene> scene; // empty = import failed (already warned)
+};
+using ModelCache = std::unordered_map<std::string, CachedModel>;
+
+// Resolve one entity's `model "<path>" node <n> primitive <p>` reference.
+// The reference fields are set unconditionally, so re-saving preserves the
+// reference even when the model file is missing. For a primitive entity
+// the imported mesh and material are copied over; keys later in the line
+// then override them, which is why the serializer writes the model keys
+// first and resolution happens as soon as all three values are known.
+// Node/root entities (primitive -1) copy nothing -- their transform and
+// place in the hierarchy come from the scene file -- but the model is
+// still imported (and cached) so a missing file warns even for them.
+void resolveModelReference(Entity& entity, const std::string& path, int node, int primitive,
+                           ModelCache& cache, int lineNumber) {
+    entity.modelSource = path;
+    entity.modelNode = node;
+    entity.modelPrimitive = primitive;
+
+    const auto [it, inserted] = cache.try_emplace(path);
+    if (inserted) {
+        Scene imported;
+        try {
+            (void)importModel(imported, path);
+            it->second.scene = std::move(imported);
+        } catch (const std::exception& e) {
+            // A missing model must not lose the whole scene (same rule as
+            // missing textures): warn, keep the entity, keep the reference.
+            log::warn("scene line {}: model '{}' not loaded: {}; entities referencing it "
+                      "keep their transforms and material overrides but have no mesh",
+                      lineNumber, path, e.what());
+        }
+    }
+    if (!it->second.scene || primitive < 0) return;
+    for (const Entity& candidate : it->second.scene->entities()) {
+        if (candidate.modelNode == node && candidate.modelPrimitive == primitive) {
+            entity.mesh = candidate.mesh;
+            entity.material = candidate.material;
+            return;
+        }
+    }
+    log::warn("scene line {}: model '{}' has no node {} primitive {} (the model file may "
+              "have changed); entity '{}' keeps its reference but has no mesh",
+              lineNumber, path, node, primitive, entity.name);
+}
+
 } // namespace
 
 std::string serializeScene(const Scene& scene) {
@@ -141,7 +203,19 @@ std::string serializeScene(const Scene& scene) {
         out << "entity " << quoted(entity.name);
         if (entity.parent != kNoEntity && names.contains(entity.parent))
             out << " parent " << quoted(names[entity.parent]);
-        if (entity.mesh) out << " mesh " << entity.mesh->name;
+        // Imported entities reference their model instead of naming a mesh.
+        // The model keys go early -- before transform and material -- so on
+        // load the re-imported mesh/material land first and the keys that
+        // follow apply as overrides (see resolveModelReference). An older
+        // build stops parsing the line at the unknown `model` key, keeping
+        // the entity and its parent but losing the rest of the line.
+        const bool modelEntity = !entity.modelSource.empty();
+        if (modelEntity) {
+            out << " model " << quoted(entity.modelSource) << " node " << entity.modelNode
+                << " primitive " << entity.modelPrimitive;
+        } else if (entity.mesh) {
+            out << " mesh " << entity.mesh->name;
+        }
         const glm::vec3 p = entity.transform.position;
         const glm::vec3 e = entity.transform.eulerDegrees();
         const glm::vec3 s = entity.transform.scale;
@@ -153,15 +227,25 @@ std::string serializeScene(const Scene& scene) {
                            "emissive {:.4g} {:.4g} {:.4g} {:.4g}",
                            m.albedo.r, m.albedo.g, m.albedo.b, m.albedo.a, m.roughness, m.metallic,
                            m.emissive.r, m.emissive.g, m.emissive.b, m.emissiveIntensity);
-        if (m.unlit) out << " unlit 1";
+        // For model entities the scalar fields below are written even at
+        // their defaults: on load they override the re-imported material,
+        // so an override that returns a field to its default (unlit off,
+        // alphaMode opaque, doubleSided off, ...) must still be written or
+        // the imported value would silently come back. Plain entities keep
+        // the terse form (defaults omitted).
+        if (m.unlit || modelEntity) out << " unlit " << (m.unlit ? 1 : 0);
         // Texture maps serialize by source (file path or procedural:
         // descriptor). Hand-built textures without a source cannot be
-        // represented and are reported, not silently dropped.
-        const auto writeMap = [&out](const char* key, const TexturePtr& map) {
+        // represented and are reported, not silently dropped -- except on
+        // model entities, where a source-less map is normally the imported
+        // embedded/unpacked map that re-importing restores, so warning
+        // would be noise on every save.
+        const auto writeMap = [&out, modelEntity](const char* key, const TexturePtr& map) {
             if (!map) return;
             if (map->source.empty()) {
-                log::warn("serializeScene: texture '{}' has no source; {} not saved",
-                          map->name, key);
+                if (!modelEntity)
+                    log::warn("serializeScene: texture '{}' has no source; {} not saved",
+                              map->name, key);
                 return;
             }
             out << ' ' << key << ' ' << quoted(map->source);
@@ -172,13 +256,29 @@ std::string serializeScene(const Scene& scene) {
         writeMap("metallicMap", m.metallicMap);
         writeMap("aoMap", m.aoMap);
         writeMap("emissiveMap", m.emissiveMap);
-        if (m.baseColorAlpha) out << " baseColorAlpha 1";
-        if (m.uvScale != glm::vec2{1.0f, 1.0f})
+        if (m.baseColorAlpha || modelEntity)
+            out << " baseColorAlpha " << (m.baseColorAlpha ? 1 : 0);
+        if (modelEntity || m.uvScale != glm::vec2{1.0f, 1.0f})
             out << std::format(" uvScale {:.4g} {:.4g}", m.uvScale.x, m.uvScale.y);
-        if (m.normalScale != 1.0f) out << std::format(" normalScale {:.4g}", m.normalScale);
-        if (m.aoStrength != 1.0f) out << std::format(" aoStrength {:.4g}", m.aoStrength);
+        if (modelEntity || m.normalScale != 1.0f)
+            out << std::format(" normalScale {:.4g}", m.normalScale);
+        if (modelEntity || m.aoStrength != 1.0f)
+            out << std::format(" aoStrength {:.4g}", m.aoStrength);
         if (!entity.visible) out << " visible 0";
         if (entity.editorOnly) out << " editorOnly 1";
+        // Alpha mode / double-sided (M6), after the maps and before the
+        // light keys. Written whenever they differ from the defaults --
+        // and always for model entities, so overriding an imported
+        // mask/blend/double-sided material back to opaque/single-sided
+        // survives the re-import on load. An older build stops parsing
+        // the line at `alphaMode`/`doubleSided`, so on a light entity it
+        // would lose the light keys after them; everything before them
+        // (transform, material, visibility) is kept.
+        if (modelEntity || m.alphaMode != AlphaMode::Opaque)
+            out << std::format(" alphaMode {} alphaCutoff {:.4g}", alphaModeName(m.alphaMode),
+                               m.alphaCutoff);
+        if (modelEntity || m.doubleSided)
+            out << " doubleSided " << (m.doubleSided ? 1 : 0);
         if (entity.light) {
             const Light& l = *entity.light;
             out << std::format(" light {} color {:.4g} {:.4g} {:.4g} intensity {:.4g} "
@@ -188,9 +288,10 @@ std::string serializeScene(const Scene& scene) {
                                l.innerAngleDegrees, l.outerAngleDegrees);
             // Shadow fields (M5) go last on the line: an older build stops
             // parsing an entity line at the first unknown key, so putting
-            // them at the end means it loses nothing it understands. They
-            // are written even when castShadow is off, so tuned settings
-            // survive toggling shadows off and saving.
+            // them at the end means a build that reaches the light keys
+            // loses nothing it understands before them. They are written
+            // even when castShadow is off, so tuned settings survive
+            // toggling shadows off and saving.
             out << std::format(" castShadow {} shadowMapSize {} shadowExtent {:.4g} "
                                "shadowBias {:.6g} shadowNormalBias {:.6g} "
                                "shadowFilterRadius {:.4g}",
@@ -205,6 +306,7 @@ std::string serializeScene(const Scene& scene) {
 Scene deserializeScene(const std::string& text) {
     Scene scene;
     std::unordered_map<std::string, EntityId> byName;
+    ModelCache modelCache; // model path -> re-imported scene, once per file
     std::istringstream input{text};
     std::string lineText;
     int lineNumber = 0;
@@ -284,6 +386,25 @@ Scene deserializeScene(const std::string& text) {
             const std::string name = reader.next();
             Entity& entity = scene.create(name);
             byName[name] = entity.id;
+            // Pending `model "<path>" node <n> primitive <p>` reference.
+            // Resolved the moment all three values are known (the
+            // serializer writes them consecutively, before transform and
+            // material), so the material keys later in the line override
+            // the imported material instead of being clobbered by it.
+            std::string pendingModel;
+            int pendingNode = -1;
+            int pendingPrimitive = -1;
+            bool haveModel = false;
+            bool haveNode = false;
+            bool havePrimitive = false;
+            bool modelResolved = false;
+            const auto maybeResolveModel = [&] {
+                if (haveModel && haveNode && havePrimitive && !modelResolved) {
+                    modelResolved = true;
+                    resolveModelReference(entity, pendingModel, pendingNode, pendingPrimitive,
+                                          modelCache, lineNumber);
+                }
+            };
             while (!reader.done()) {
                 const std::string key = reader.next();
                 if (key == "parent") {
@@ -299,6 +420,19 @@ Scene deserializeScene(const std::string& text) {
                         log::warn("scene line {}: mesh '{}' is not a built-in primitive; "
                                   "the application must assign it",
                                   lineNumber, meshName);
+                } else if (key == "model") {
+                    pendingModel = reader.next();
+                    haveModel = true;
+                    haveNode = havePrimitive = modelResolved = false;
+                    maybeResolveModel();
+                } else if (key == "node") {
+                    pendingNode = static_cast<int>(reader.number());
+                    haveNode = true;
+                    maybeResolveModel();
+                } else if (key == "primitive") {
+                    pendingPrimitive = static_cast<int>(reader.number());
+                    havePrimitive = true;
+                    maybeResolveModel();
                 } else if (key == "position") entity.transform.position = reader.vec3();
                 else if (key == "rotation") entity.transform.setEulerDegrees(reader.vec3());
                 else if (key == "scale") entity.transform.scale = reader.vec3();
@@ -342,6 +476,18 @@ Scene deserializeScene(const std::string& text) {
                     entity.material.normalScale = reader.number();
                 else if (key == "aoStrength")
                     entity.material.aoStrength = reader.number();
+                else if (key == "alphaMode") {
+                    const std::string mode = reader.next();
+                    if (mode == "opaque") entity.material.alphaMode = AlphaMode::Opaque;
+                    else if (mode == "mask") entity.material.alphaMode = AlphaMode::Mask;
+                    else if (mode == "blend") entity.material.alphaMode = AlphaMode::Blend;
+                    else
+                        log::warn("scene line {}: unknown alphaMode '{}', keeping {}",
+                                  lineNumber, mode, alphaModeName(entity.material.alphaMode));
+                } else if (key == "alphaCutoff")
+                    entity.material.alphaCutoff = reader.number();
+                else if (key == "doubleSided")
+                    entity.material.doubleSided = reader.number() != 0.0f;
                 else if (key == "unlit") entity.material.unlit = reader.number() != 0.0f;
                 else if (key == "visible") entity.visible = reader.number() != 0.0f;
                 else if (key == "editorOnly") entity.editorOnly = reader.number() != 0.0f;
@@ -377,6 +523,22 @@ Scene deserializeScene(const std::string& text) {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line
                 }
+            }
+            if (haveModel && !modelResolved) {
+                // Incomplete reference (hand-edited file, or an unknown key
+                // stopped the line early): keep what was read so re-saving
+                // preserves it, but nothing can be re-imported from it.
+                log::warn("scene line {}: incomplete model reference for '{}' (expected "
+                          "model \"<path>\" node <n> primitive <p>); reference kept, "
+                          "no mesh restored",
+                          lineNumber, name);
+                entity.modelSource = pendingModel;
+                entity.modelNode = haveNode ? pendingNode : -1;
+                entity.modelPrimitive = havePrimitive ? pendingPrimitive : -1;
+            } else if (!haveModel && (haveNode || havePrimitive)) {
+                log::warn("scene line {}: node/primitive keys without a model key on '{}'; "
+                          "ignoring them",
+                          lineNumber, name);
             }
         } else {
             log::warn("scene line {}: ignoring unknown statement '{}'", lineNumber, keyword);

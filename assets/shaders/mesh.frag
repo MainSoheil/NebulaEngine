@@ -2,8 +2,10 @@
 // Nebula mesh fragment shader: a compact physically based lighting model
 // (GGX specular + Lambert diffuse, the same family as glTF's PBR) with up to
 // 8 directional/point/spot lights, one directional shadow map with PCF, and
-// image-based ambient from the analytic sky (M5). Everything is linear HDR;
-// the tone-mapping pass (tonemap.frag) forms the final display image.
+// image-based ambient from the analytic sky (M5). Alpha-mask discard and
+// double-sided back-face normal flipping arrived with model import (M6).
+// Everything is linear HDR; the tone-mapping pass (tonemap.frag) forms the
+// final display image.
 
 layout(location = 0) in vec3 inWorldPosition;
 layout(location = 1) in vec3 inNormal;
@@ -39,7 +41,10 @@ layout(push_constant) uniform Push {
     mat4 model;
     vec4 albedo;
     vec4 emissive;
-    vec4 params; // x = roughness, y = metallic, z = unlit, w = selected
+    // x = roughness, y = metallic, z = flags bitfield (1 = unlit,
+    // 2 = selected, 4 = alpha-mask), w = alpha cutoff for mask mode.
+    // Must match PushConstants in RendererImpl.hpp.
+    vec4 params;
     vec4 uvParams; // xy = uv scale, z = normal scale, w = AO strength
 } push;
 
@@ -163,13 +168,28 @@ float shadowFactor(vec3 worldPosition, vec3 normal, float ndl) {
 void main() {
     vec2 uv = inUv * push.uvParams.xy;
     vec4 base = push.albedo * inColor * texture(baseColorMap, uv);
+    // Material flags packed into params.z (see PushConstants): bit0 unlit,
+    // bit1 selected, bit2 alpha-mask. params.w is the mask cutoff.
+    int flags = int(push.params.z + 0.5);
+    bool unlit = (flags & 1) != 0;
+    bool selected = (flags & 2) != 0;
+    bool alphaMask = (flags & 4) != 0;
+    // Alpha test (glTF MASK): cut-out surfaces such as foliage. Discarding
+    // keeps depth writing and needs no sorting, unlike blending. Runs
+    // before the unlit return so mask + unlit still cuts out.
+    if (alphaMask && base.a < push.params.w) discard;
     vec3 emissive = push.emissive.rgb * push.emissive.w * texture(emissiveMap, uv).rgb;
-    if (push.params.z > 0.5) { // unlit: editor helpers, debug drawing
+    if (unlit) { // editor helpers, debug drawing
         outColor = vec4(base.rgb + emissive, base.a);
         return;
     }
 
     vec3 geometricNormal = normalize(inNormal);
+    // Double-sided materials rasterise back faces too (cull-none pipeline);
+    // their interpolated normal still points away from the viewer, so flip
+    // it or the back side would light as if facing away. Single-sided
+    // pipelines cull back faces, so this only fires where it should.
+    if (!gl_FrontFacing) geometricNormal = -geometricNormal;
     vec3 tangentNormal = texture(normalMap, uv).xyz * 2.0 - 1.0;
     tangentNormal.xy *= push.uvParams.z; // normal scale
     vec3 n = normalize(tangentFrame(geometricNormal, inWorldPosition, uv) * tangentNormal);
@@ -249,7 +269,7 @@ void main() {
     }
 
     result += emissive;
-    if (push.params.w > 0.5) result += vec3(0.08, 0.06, 0.0); // selection tint
+    if (selected) result += vec3(0.08, 0.06, 0.0); // selection tint
 
     // Exponential fog by distance from the camera.
     if (frame.fog.w > 0.0) {

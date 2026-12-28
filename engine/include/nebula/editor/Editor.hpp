@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nebula/assets/ModelImporter.hpp"
 #include "nebula/editor/Gizmo.hpp"
 #include "nebula/scene/Scene.hpp"
 
@@ -40,8 +41,8 @@ public:
     // play() snapshots the authored scene; fixedUpdate/simulation must mutate
     // activeScene(), never `scene`. stop() discards the snapshot, restoring
     // the authored scene exactly as it was. Editor mutation operations
-    // (create/delete/duplicate/rename/nudge/gizmo/inspector setters) are
-    // refused while playing or paused, so authored data cannot change
+    // (create/delete/duplicate/rename/nudge/gizmo/inspector setters/model
+    // import) are refused while playing or paused, so authored data cannot change
     // mid-simulation by accident.
     bool play();
     bool pause();
@@ -73,6 +74,14 @@ public:
     Entity* createEntity(const std::string& name, EntityId parent = kNoEntity);
     Entity* createPrimitive(const std::string& primitive);
     Entity* createLight(LightType type);
+    // Import a glTF/GLB model into the authored scene under `parent`
+    // (kNoEntity = scene root, at the origin) and select its root wrapper.
+    // One undo entry ("Import model"). On failure the scene and selection
+    // are rolled back to exactly what they were, the error is logged, and
+    // std::nullopt is returned; refused while playing/paused like every
+    // other mutation.
+    std::optional<ImportReport> importModel(const std::string& path,
+                                            EntityId parent = kNoEntity);
     Entity* duplicateEntity(EntityId id);
     Entity* duplicateSelected();
     bool deleteEntity(EntityId id); // deletes the subtree

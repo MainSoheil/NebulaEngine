@@ -38,7 +38,7 @@ layout(push_constant) uniform Push {
     mat4 model;
     vec4 albedo;
     vec4 emissive; // rgb = colour, w = intensity
-    vec4 params;   // x = roughness, y = metallic, z = unlit, w = selected
+    vec4 params;   // x = roughness, y = metallic, z = flags, w = alpha cutoff (see mesh.frag)
     vec4 uvParams; // xy = uv scale, z = normal scale, w = AO strength
 } push;
 

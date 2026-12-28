@@ -108,6 +108,15 @@ const char* toneMappingName(ToneMapping mode) {
     return "Unknown";
 }
 
+const char* alphaModeName(AlphaMode mode) {
+    switch (mode) {
+    case AlphaMode::Opaque: return "Opaque";
+    case AlphaMode::Mask: return "Mask";
+    case AlphaMode::Blend: return "Blend";
+    }
+    return "Unknown";
+}
+
 std::string formatBytes(std::size_t bytes) {
     if (bytes < 1024) return std::format("{} B", bytes);
     if (bytes < 1024 * 1024) return std::format("{:.1f} KiB", static_cast<double>(bytes) / 1024.0);
@@ -552,6 +561,45 @@ private:
             Entity* entity = editor_.createEntity("Entity", parent);
             if (entity) setStatus(std::format("Created entity '{}'", entity->name));
         });
+    }
+    // Place a glTF/GLB model into the scene (asset browser "Place in
+    // Scene" and the import-path "Import Model" button share this). The
+    // model goes under the selected entity when one is selected, else at
+    // the scene root (origin); Editor::importModel owns the undo entry,
+    // rollback on failure, and selecting the imported root. Importer
+    // warnings are already in the Console log; the status line carries the
+    // counts plus the first warning so they are not missed.
+    void placeModel(const std::string& path) {
+        if (path.empty()) {
+            setStatus("Model import failed: enter a model path first", true);
+            return;
+        }
+        if (editor_.inRuntime()) {
+            setStatus("Model import failed: stop play mode to edit the scene", true);
+            return;
+        }
+        flushTransaction();
+        const Entity* parentEntity = editor_.selectedEntity();
+        const EntityId parent = parentEntity ? parentEntity->id : kNoEntity;
+        const std::string parentName = parentEntity ? parentEntity->name : std::string{};
+        const std::optional<ImportReport> report = editor_.importModel(path, parent);
+        if (!report) {
+            setStatus(std::format("Model import failed: {} (see Console)", path), true);
+            return;
+        }
+        const std::string fileName = fs::path{path}.filename().string();
+        std::string status = std::format(
+            "Placed model '{}'{}: {} entities, {} meshes, {} materials, {} textures",
+            fileName.empty() ? path : fileName,
+            parent == kNoEntity ? std::string{" at scene root"}
+                                : std::format(" under '{}'", parentName),
+            report->entitiesCreated, report->meshes, report->materials, report->textures);
+        if (!report->warnings.empty()) {
+            status += std::format("; {} warning(s), first: {}", report->warnings.size(),
+                                  report->warnings.front());
+            if (report->warnings.size() > 1) status += " (see Console for all)";
+        }
+        setStatus(status);
     }
     void duplicateEntity(EntityId id) {
         if (id == kNoEntity) return;
@@ -1815,8 +1863,9 @@ private:
                 }
                 ImGui::EndCombo();
             }
-            tooltip("Replacing a custom mesh with a primitive discards the custom "
-                    "geometry (undo brings it back). Model import arrives in M6.");
+            tooltip("Replacing a custom or imported mesh with a primitive discards that "
+                    "geometry (undo brings it back). Import models from Assets > Models "
+                    "(Place in Scene) or the Import Model button.");
             if (display->mesh) {
                 const Bounds bounds = display->mesh->bounds();
                 ImGui::TextDisabled("%zu vertices, %zu triangles, %s",
@@ -1831,13 +1880,23 @@ private:
             } else {
                 ImGui::TextDisabled("No mesh: this entity draws nothing (group or light).");
             }
+            if (!display->modelSource.empty()) {
+                // Imported entity: scene files reference the model and
+                // re-import it on load; material edits below are saved as
+                // overrides on top of the imported material.
+                ImGui::TextWrapped("Model: %s (node %d, primitive %d)",
+                                   display->modelSource.c_str(), display->modelNode,
+                                   display->modelPrimitive);
+            }
         }
 
         if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
             const Material& material = display->material;
             ImGui::TextDisabled("Colours are stored linear; pickers show sRGB.");
-            ImGui::TextDisabled("Material '%s'%s", material.name.c_str(),
-                                material.isTransparent() ? "  (transparent)" : "");
+            const char* materialSuffix = material.alphaMode == AlphaMode::Mask
+                                             ? "  (alpha mask)"
+                                             : material.isTransparent() ? "  (transparent)" : "";
+            ImGui::TextDisabled("Material '%s'%s", material.name.c_str(), materialSuffix);
             color4Field("Albedo", material.albedo, "Edit Albedo", [&](glm::vec4 value) {
                 applyMaterial([&](Material& m) { m.albedo = value; });
             });
@@ -1857,6 +1916,40 @@ private:
                                applyMaterial(
                                    [&](Material& m) { m.emissiveIntensity = value; });
                            });
+            // Alpha mode (glTF alphaMode): Opaque ignores alpha except for
+            // the legacy rule below, Mask discards fragments under the
+            // cutoff (cut-out foliage; depth-writes, no sorting), Blend is
+            // classic sorted transparency.
+            if (ImGui::BeginCombo("Alpha Mode", alphaModeName(material.alphaMode))) {
+                for (const AlphaMode mode :
+                     {AlphaMode::Opaque, AlphaMode::Mask, AlphaMode::Blend}) {
+                    if (ImGui::Selectable(alphaModeName(mode), material.alphaMode == mode)) {
+                        instantEdit(std::string{"Set Alpha Mode "} + alphaModeName(mode),
+                                    [&] {
+                                        applyMaterial(
+                                            [&](Material& m) { m.alphaMode = mode; });
+                                    });
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            tooltip("Opaque: alpha ignored (unless Base Color Alpha / albedo alpha make it "
+                    "transparent). Mask: discard fragments below Alpha Cutoff. "
+                    "Blend: transparent, sorted back-to-front.");
+            if (material.alphaMode == AlphaMode::Mask) {
+                sliderField("Alpha Cutoff", material.alphaCutoff, 0.0f, 1.0f,
+                            "Edit Alpha Cutoff", [&](float value) {
+                                applyMaterial([&](Material& m) { m.alphaCutoff = value; });
+                            });
+                tooltip("Fragments with base-colour alpha below this are discarded");
+            }
+            bool doubleSided = material.doubleSided;
+            if (ImGui::Checkbox("Double Sided", &doubleSided))
+                instantEdit(doubleSided ? "Set Double Sided" : "Set Single Sided", [&] {
+                    applyMaterial([&](Material& m) { m.doubleSided = doubleSided; });
+                });
+            tooltip("Render back faces too (foliage, cloth, thin shells); "
+                    "back-face normals flip so they light correctly");
             bool unlit = material.unlit;
             if (ImGui::Checkbox("Unlit", &unlit))
                 instantEdit(unlit ? "Set Unlit" : "Set Lit",
@@ -1868,8 +1961,9 @@ private:
                 instantEdit("Toggle Base Color Alpha", [&] {
                     applyMaterial([&](Material& m) { m.baseColorAlpha = baseAlpha; });
                 });
-            tooltip("Treat the base colour map's alpha as transparency. "
-                    "Auto-detected when a map is loaded; override here if needed.");
+            tooltip("Legacy Opaque-mode rule: treat the base colour map's alpha as "
+                    "transparency. Mask and Blend always use the alpha. Auto-detected "
+                    "when a map is loaded; override here if needed.");
             dragVec2Field("UV Scale", material.uvScale, 0.05f, "Edit UV Scale",
                           [&](glm::vec2 value) {
                               applyMaterial([&](Material& m) { m.uvScale = value; });
@@ -2359,11 +2453,23 @@ private:
             refreshAssets();
             setStatus(std::format("Scanned {}: {} files", assetRoot_.data(), assets_.size()));
         }
-        ImGui::SetNextItemWidth(-110.0f);
+        ImGui::SetNextItemWidth(-238.0f);
         ImGui::InputText("##ImportPath", importPath_.data(), importPath_.size());
-        tooltip("Path of a file to copy into <root>/imported/");
+        tooltip("Path of a file: Import copies it into <root>/imported/; Import Model "
+                "places a glTF/GLB model from this path directly into the scene");
         ImGui::SameLine();
         if (ImGui::Button("Import", ImVec2{96.0f, 0.0f})) importAsset();
+        tooltip("Copy the file into <root>/imported/ (catalogues it; does not place "
+                "anything in the scene)");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(editor_.inRuntime());
+        if (ImGui::Button("Import Model", ImVec2{128.0f, 0.0f}))
+            placeModel(importPath_.data());
+        ImGui::EndDisabled();
+        tooltip(editor_.inRuntime()
+                    ? "Stop play mode to import a model into the scene"
+                    : "Import the glTF/GLB model at this path into the scene, under the "
+                      "selected entity or at the scene root; the file is not copied");
 
         if (!assetRootExists_) {
             ImGui::TextColored(ImVec4{0.98f, 0.80f, 0.35f, 1.0f},
@@ -2423,7 +2529,8 @@ private:
             }
         }
         if (assets_.empty())
-            ImGui::TextDisabled("No files found. Import a texture or scene to get started.");
+            ImGui::TextDisabled("No files found. Import a texture, scene or model to get "
+                                "started.");
         ImGui::EndChild();
         ImGui::End();
     }
@@ -2459,10 +2566,36 @@ private:
             ImGui::SameLine();
             ImGui::TextDisabled("Replaces the current scene (stops play, clears undo).");
             break;
-        case AssetCategory::Models:
-            ImGui::TextDisabled("Model import (glTF/GLB) arrives in M6; this file is "
-                                "catalogued only for now.");
+        case AssetCategory::Models: {
+            const std::string ext = lowerExtension(fs::path{asset.fullPath});
+            if (ext != ".gltf" && ext != ".glb") {
+                ImGui::TextDisabled("Only glTF/GLB models can be placed in the scene; "
+                                    "this file is catalogued only.");
+                break;
+            }
+            // Copy the parent name before the button: a failed import rolls
+            // the scene back by assignment, which would dangle a pointer
+            // into the old entity deque.
+            const Entity* parentEntity = editor_.selectedEntity();
+            const bool hasParent = parentEntity != nullptr;
+            const std::string parentName = hasParent ? parentEntity->name : std::string{};
+            ImGui::BeginDisabled(editor_.inRuntime());
+            if (ImGui::SmallButton("Place in Scene")) placeModel(asset.fullPath);
+            ImGui::EndDisabled();
+            tooltip(editor_.inRuntime()
+                        ? "Stop play mode to place a model in the scene"
+                        : "Import this model into the scene (one undo step; the imported "
+                          "root becomes the selection)");
+            ImGui::SameLine();
+            if (editor_.inRuntime())
+                ImGui::TextDisabled("Stop play mode to place models.");
+            else if (hasParent)
+                ImGui::TextDisabled("Places under selected '%s'.", parentName.c_str());
+            else
+                ImGui::TextDisabled("Places at the scene root (origin); select an entity "
+                                    "first to place under it.");
             break;
+        }
         case AssetCategory::Materials:
             ImGui::TextDisabled("Material files are catalogued only; edit materials "
                                 "in the Inspector.");
