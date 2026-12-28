@@ -118,6 +118,8 @@ void Scene::buildFrame(FrameData& frame, float aspect, bool editorMode, EntityId
     frame.ambientLight = ambientLight;
     frame.fogColor = fogColor;
     frame.fogDensity = fogDensity;
+    frame.environment = environment;
+    frame.post = post;
 
     // World matrices in one pass. Entities are stored in creation order and a
     // parent is always created before its children, so parents resolve first;
@@ -159,6 +161,8 @@ Scene Scene::clone() const {
     copy.ambientLight = ambientLight;
     copy.fogColor = fogColor;
     copy.fogDensity = fogDensity;
+    copy.environment = environment;
+    copy.post = post;
     copy.nextId_ = nextId_;
     std::unordered_map<std::uint64_t, MeshPtr> clonedMeshes;
     std::unordered_map<std::uint64_t, TexturePtr> clonedTextures;

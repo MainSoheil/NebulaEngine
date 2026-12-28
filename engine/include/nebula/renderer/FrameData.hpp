@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/Light.hpp"
 #include "nebula/renderer/Material.hpp"
 #include "nebula/renderer/Mesh.hpp"
@@ -30,6 +31,12 @@ struct FrameData {
     glm::vec3 ambientLight{0.12f};
     glm::vec3 fogColor{0.01f, 0.01f, 0.02f};
     float fogDensity = 0.0f;
+    // Sky/ambient environment and final image formation (M5). clearColor,
+    // ambientLight and fog above stay for compatibility: clearColor is the
+    // background when the sky is disabled, ambientLight is a flat ambient
+    // term on top of the sky-derived one.
+    EnvironmentSettings environment;
+    PostSettings post;
     std::vector<DrawItem> items;
     std::vector<Light> lights; // renderer uses at most kMaxLights
     bool wireframe = false;    // debug view: draw triangles as lines

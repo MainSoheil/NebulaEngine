@@ -4,6 +4,7 @@
 #include "nebula/editor/Editor.hpp"
 #include "nebula/editor/Gizmo.hpp"
 #include "nebula/renderer/Frustum.hpp"
+#include "nebula/renderer/RenderMath.hpp"
 #include "nebula/renderer/Texture.hpp"
 #include "nebula/scene/Scene.hpp"
 #include "nebula/scene/SceneSerializer.hpp"
@@ -539,6 +540,316 @@ void gizmoDragSession() {
     CHECK(nearVec(scene.find(cubeId)->transform.position, {0, 0, 0}, 1e-3f));
 }
 
+void shadowCameraFit() {
+    using namespace renderMath;
+    const glm::vec3 boundsMin{-5.0f, 0.0f, -3.0f};
+    const glm::vec3 boundsMax{4.0f, 6.0f, 7.0f};
+    const float radius = glm::length(boundsMax - boundsMin) * 0.5f;
+
+    const auto cornersInside = [&](const DirectionalShadowCamera& camera) {
+        for (int corner = 0; corner < 8; ++corner) {
+            const glm::vec3 point{(corner & 1) ? boundsMax.x : boundsMin.x,
+                                  (corner & 2) ? boundsMax.y : boundsMin.y,
+                                  (corner & 4) ? boundsMax.z : boundsMin.z};
+            const glm::vec4 clip = camera.viewProjection * glm::vec4{point, 1.0f};
+            const glm::vec3 ndc = glm::vec3{clip} / clip.w;
+            CHECK(std::abs(ndc.x) <= 1.0f + 1e-4f);
+            CHECK(std::abs(ndc.y) <= 1.0f + 1e-4f);
+            CHECK(ndc.z >= -1e-4f && ndc.z <= 1.0f + 1e-4f); // Vulkan depth [0, 1]
+        }
+    };
+
+    // Auto-fit contains every corner, for a typical sun, a straight-down
+    // sun (degenerate up hint), a horizontal light and a shallow one.
+    for (const glm::vec3 direction : {glm::vec3{-0.45f, -1.0f, -0.35f},
+                                      glm::vec3{0.0f, -1.0f, 0.0f}, glm::vec3{1.0f, 0.0f, 0.0f},
+                                      glm::vec3{0.2f, -0.1f, 1.0f}, glm::vec3{0.0f, 0.0f, 0.0f}}) {
+        const DirectionalShadowCamera camera =
+            fitDirectionalShadowCamera(direction, boundsMin, boundsMax, 0.0f);
+        cornersInside(camera);
+        CHECK(camera.extent > 0.0f && camera.extent <= radius + 1e-4f); // tight, not sphere
+        CHECK(camera.nearPlane > 0.0f && camera.farPlane > camera.nearPlane);
+        // viewProjection really is projection * view.
+        const glm::vec4 viaParts =
+            camera.projection * (camera.view * glm::vec4{1.0f, 2.0f, 3.0f, 1.0f});
+        const glm::vec4 viaCombined = camera.viewProjection * glm::vec4{1.0f, 2.0f, 3.0f, 1.0f};
+        CHECK(near(viaParts.x, viaCombined.x, 1e-3f) && near(viaParts.z, viaCombined.z, 1e-3f));
+    }
+
+    // Extent override is respected verbatim, large or small: it is not
+    // silently expanded to fit (that would defeat the texel-density knob).
+    const DirectionalShadowCamera wide =
+        fitDirectionalShadowCamera({0.0f, -1.0f, 0.0f}, boundsMin, boundsMax, 25.0f);
+    CHECK(near(wide.extent, 25.0f));
+    CHECK(near(wide.projection[0][0], 1.0f / 25.0f, 1e-6f));
+    CHECK(near(wide.projection[1][1], 1.0f / 25.0f, 1e-6f));
+    cornersInside(wide);
+    const DirectionalShadowCamera tight =
+        fitDirectionalShadowCamera({0.0f, -1.0f, 0.0f}, boundsMin, boundsMax, 0.5f);
+    CHECK(near(tight.extent, 0.5f));
+    bool anyOutside = false;
+    for (int corner = 0; corner < 8; ++corner) {
+        const glm::vec3 point{(corner & 1) ? boundsMax.x : boundsMin.x,
+                              (corner & 2) ? boundsMax.y : boundsMin.y,
+                              (corner & 4) ? boundsMax.z : boundsMin.z};
+        const glm::vec4 clip = tight.viewProjection * glm::vec4{point, 1.0f};
+        if (std::abs(clip.x) > 1.0f || std::abs(clip.y) > 1.0f) anyOutside = true;
+    }
+    CHECK(anyOutside);
+
+    // Degenerate point bounds still produce a finite, usable camera.
+    const DirectionalShadowCamera point =
+        fitDirectionalShadowCamera({-1.0f, -1.0f, 0.0f}, {1.0f, 2.0f, 3.0f}, {1.0f, 2.0f, 3.0f},
+                                   0.0f);
+    const glm::vec4 clip = point.viewProjection * glm::vec4{1.0f, 2.0f, 3.0f, 1.0f};
+    CHECK(std::isfinite(clip.x) && std::isfinite(clip.y) && std::isfinite(clip.z));
+    CHECK(std::abs(clip.x) <= 1.0f && std::abs(clip.y) <= 1.0f);
+    CHECK(clip.z >= 0.0f && clip.z <= 1.0f);
+
+    // UV mapping matches the negative-viewport-height convention: NDC +Y
+    // is the top row of the shadow map (v = 0).
+    CHECK(nearVec(clipToShadowUv({1.0f, 1.0f, 0.5f}), {1.0f, 0.0f, 0.5f}));
+    CHECK(nearVec(clipToShadowUv({-1.0f, -1.0f, 0.0f}), {0.0f, 1.0f, 0.0f}));
+    CHECK(nearVec(clipToShadowUv({0.0f, 0.0f, 0.25f}), {0.5f, 0.5f, 0.25f}));
+}
+
+void toneMappingCurves() {
+    using namespace renderMath;
+    for (const ToneMapping mode : {ToneMapping::None, ToneMapping::Reinhard, ToneMapping::ACES}) {
+        CHECK(near(toneMapChannel(0.0f, mode, 1.0f), 0.0f));   // black stays black
+        CHECK(near(toneMapChannel(-2.0f, mode, 1.0f), 0.0f));  // negatives clamp
+        float previous = -1.0f;
+        for (const float input : {0.0f, 0.01f, 0.1f, 0.5f, 1.0f, 2.0f, 10.0f, 100.0f}) {
+            const float output = toneMapChannel(input, mode, 1.0f);
+            // Monotonic; non-strict only because Reinhard/ACES saturate at
+            // exactly 1.0 in float for large inputs.
+            CHECK(output >= previous);
+            previous = output;
+        }
+        CHECK(toneMapChannel(2.0f, mode, 1.0f) > toneMapChannel(1.0f, mode, 1.0f));
+        CHECK(toneMapChannel(1.0f, mode, 1.0f) > toneMapChannel(0.5f, mode, 1.0f));
+    }
+    // Reinhard / ACES compress HDR into [0, 1]; None passes through.
+    CHECK(toneMapChannel(1e6f, ToneMapping::Reinhard, 1.0f) <= 1.0f);
+    CHECK(toneMapChannel(1e6f, ToneMapping::Reinhard, 1.0f) > 0.99f);
+    CHECK(toneMapChannel(1e6f, ToneMapping::ACES, 1.0f) <= 1.0f);
+    CHECK(toneMapChannel(1e6f, ToneMapping::ACES, 1.0f) > 0.99f);
+    CHECK(near(toneMapChannel(3.0f, ToneMapping::None, 1.0f), 3.0f));
+    // Known points of the documented formulas.
+    CHECK(near(toneMapChannel(1.0f, ToneMapping::Reinhard, 1.0f), 0.5f, 1e-6f));
+    CHECK(near(toneMapChannel(3.0f, ToneMapping::Reinhard, 1.0f), 0.75f, 1e-6f));
+    CHECK(near(toneMapChannel(1.0f, ToneMapping::ACES, 1.0f), 0.8038f, 1e-3f));
+    // Exposure multiplies before the curve.
+    CHECK(near(toneMapChannel(0.5f, ToneMapping::None, 2.0f), 1.0f, 1e-6f));
+    CHECK(near(toneMapChannel(0.5f, ToneMapping::Reinhard, 2.0f),
+               toneMapChannel(1.0f, ToneMapping::Reinhard, 1.0f), 1e-6f));
+    CHECK(near(toneMapChannel(5.0f, ToneMapping::ACES, 0.0f), 0.0f));
+    const glm::vec3 mapped = toneMap({0.0f, 1.0f, 4.0f}, ToneMapping::Reinhard, 1.0f);
+    CHECK(nearVec(mapped, {0.0f, 0.5f, 0.8f}, 1e-6f));
+}
+
+void skyAndIrradiance() {
+    using namespace renderMath;
+    const EnvironmentSettings env; // defaults
+    // Gradient stops are exact at zenith / horizon / ground.
+    CHECK(nearVec(skyColor({0.0f, 1.0f, 0.0f}, env), env.zenithColor, 1e-6f));
+    CHECK(nearVec(skyColor({1.0f, 0.0f, 0.0f}, env), env.horizonColor, 1e-6f));
+    CHECK(nearVec(skyColor({0.0f, 0.0f, -1.0f}, env), env.horizonColor, 1e-6f));
+    CHECK(nearVec(skyColor({0.0f, -1.0f, 0.0f}, env), env.groundColor, 1e-6f));
+    // Direction need not be normalized; zero falls back to zenith.
+    CHECK(nearVec(skyColor({0.0f, 5.0f, 0.0f}, env), env.zenithColor, 1e-6f));
+    CHECK(nearVec(skyColor({0.0f, 0.0f, 0.0f}, env), env.zenithColor, 1e-6f));
+    // Between stops the colour is between them (per channel).
+    const glm::vec3 midway = skyColor(glm::normalize(glm::vec3{1.0f, 1.0f, 0.0f}), env);
+    CHECK(midway.b > env.zenithColor.b && midway.b < env.horizonColor.b);
+    // skyIntensity scales radiance; skyEnabled does not (it only gates the
+    // background pass, not the light the sky casts).
+    EnvironmentSettings bright = env;
+    bright.skyIntensity = 2.0f;
+    CHECK(nearVec(skyColor({0.0f, 1.0f, 0.0f}, bright), env.zenithColor * 2.0f, 1e-6f));
+    EnvironmentSettings hidden = env;
+    hidden.skyEnabled = false;
+    CHECK(nearVec(skyColor({0.0f, 1.0f, 0.0f}, hidden), env.zenithColor, 1e-6f));
+
+    // Constant unit sky: irradiance is pi for every normal (the SH anchor).
+    EnvironmentSettings constant;
+    constant.zenithColor = constant.horizonColor = constant.groundColor = glm::vec3{1.0f};
+    const SkySh constantSh = computeSkySh(constant);
+    for (const glm::vec3 normal :
+         {glm::vec3{0.0f, 1.0f, 0.0f}, glm::vec3{0.0f, -1.0f, 0.0f}, glm::vec3{1.0f, 0.0f, 0.0f},
+          glm::normalize(glm::vec3{1.0f, 2.0f, 3.0f})}) {
+        const glm::vec3 irradiance = evaluateSkyIrradiance(constantSh, normal);
+        CHECK(nearVec(irradiance, glm::vec3{3.14159265f}, 0.05f));
+    }
+
+    // Default sky: up-facing surfaces get more ambient than down-facing,
+    // everything is positive, and the L1 Y coefficient points up.
+    const SkySh sh = computeSkySh(env);
+    CHECK(sh.coefficients[0].x > 0.0f && sh.coefficients[0].y > 0.0f &&
+          sh.coefficients[0].z > 0.0f);
+    CHECK(sh.coefficients[1].y > 0.0f); // brighter above than below
+    const glm::vec3 up = evaluateSkyIrradiance(sh, {0.0f, 1.0f, 0.0f});
+    const glm::vec3 down = evaluateSkyIrradiance(sh, {0.0f, -1.0f, 0.0f});
+    const glm::vec3 side = evaluateSkyIrradiance(sh, {1.0f, 0.0f, 0.0f});
+    CHECK(up.x > 0.0f && down.x > 0.0f && side.x > 0.0f);
+    CHECK(up.y > side.y && side.y > down.y);
+
+    // Brighter sky => brighter irradiance, linearly; ambientIntensity
+    // scales at evaluation time.
+    const glm::vec3 brightUp = skyIrradiance(bright, {0.0f, 1.0f, 0.0f});
+    CHECK(nearVec(brightUp, up * 2.0f, 1e-4f));
+    CHECK(nearVec(evaluateSkyIrradiance(sh, {0.0f, 1.0f, 0.0f}, 0.5f), up * 0.5f, 1e-6f));
+    EnvironmentSettings dimAmbient = env;
+    dimAmbient.ambientIntensity = 0.25f;
+    CHECK(nearVec(skyIrradiance(dimAmbient, {0.0f, 1.0f, 0.0f}), up * 0.25f, 1e-4f));
+}
+
+void environmentSerialization() {
+    Scene scene;
+    scene.environment.skyEnabled = false;
+    scene.environment.zenithColor = {0.11f, 0.22f, 0.33f};
+    scene.environment.horizonColor = {0.44f, 0.55f, 0.66f};
+    scene.environment.groundColor = {0.07f, 0.08f, 0.09f};
+    scene.environment.skyIntensity = 1.75f;
+    scene.environment.ambientIntensity = 0.35f;
+    scene.post.toneMapping = ToneMapping::Reinhard;
+    scene.post.exposure = 1.6f;
+    Light sun;
+    sun.castShadow = true;
+    sun.shadowMapSize = 4096;
+    sun.shadowExtent = 12.5f;
+    sun.shadowBias = 0.00125f;
+    sun.shadowNormalBias = 0.045f;
+    sun.shadowFilterRadius = 2.5f;
+    scene.createLight("Sun", sun, {0.0f, 5.0f, 0.0f});
+    // A point light keeps its (currently inert) shadow settings too.
+    Light lamp;
+    lamp.type = LightType::Point;
+    lamp.castShadow = true;
+    lamp.shadowMapSize = 512;
+    scene.createLight("Lamp", lamp, {1.0f, 2.0f, 0.0f});
+
+    Scene loaded = deserializeScene(serializeScene(scene));
+    CHECK(!loaded.environment.skyEnabled);
+    CHECK(nearVec(loaded.environment.zenithColor, {0.11f, 0.22f, 0.33f}, 1e-3f));
+    CHECK(nearVec(loaded.environment.horizonColor, {0.44f, 0.55f, 0.66f}, 1e-3f));
+    CHECK(nearVec(loaded.environment.groundColor, {0.07f, 0.08f, 0.09f}, 1e-3f));
+    CHECK(near(loaded.environment.skyIntensity, 1.75f, 1e-3f));
+    CHECK(near(loaded.environment.ambientIntensity, 0.35f, 1e-3f));
+    CHECK(loaded.post.toneMapping == ToneMapping::Reinhard);
+    CHECK(near(loaded.post.exposure, 1.6f, 1e-3f));
+    const Entity* loadedSun = loaded.findByName("Sun");
+    CHECK(loadedSun != nullptr && loadedSun->light.has_value());
+    if (loadedSun && loadedSun->light) {
+        const Light& l = *loadedSun->light;
+        CHECK(l.castShadow);
+        CHECK(l.shadowMapSize == 4096);
+        CHECK(near(l.shadowExtent, 12.5f, 1e-3f));
+        CHECK(near(l.shadowBias, 0.00125f, 1e-6f));
+        CHECK(near(l.shadowNormalBias, 0.045f, 1e-6f));
+        CHECK(near(l.shadowFilterRadius, 2.5f, 1e-3f));
+    }
+    const Entity* loadedLamp = loaded.findByName("Lamp");
+    CHECK(loadedLamp != nullptr && loadedLamp->light.has_value());
+    if (loadedLamp && loadedLamp->light) {
+        CHECK(loadedLamp->light->castShadow);
+        CHECK(loadedLamp->light->shadowMapSize == 512);
+    }
+
+    // Pre-M5 file (no environment/post/shadow keys) loads with defaults.
+    Scene old = deserializeScene(
+        "nebula-scene 1\n"
+        "scene \"Old\"\n"
+        "clear 0.015 0.02 0.035 1\n"
+        "ambient 0.12 0.13 0.16\n"
+        "fog 0.015 0.02 0.035 0.012\n"
+        "camera position 0 2.7 7.6 yaw 0 pitch -12 fov 60 near 0.1 far 500\n"
+        "entity \"Sun\" light directional color 1 0.95 0.85 intensity 2.6 "
+        "direction -0.45 -1 -0.35\n");
+    const EnvironmentSettings defaults;
+    CHECK(old.environment.skyEnabled == defaults.skyEnabled);
+    CHECK(nearVec(old.environment.zenithColor, defaults.zenithColor, 1e-6f));
+    CHECK(nearVec(old.environment.horizonColor, defaults.horizonColor, 1e-6f));
+    CHECK(nearVec(old.environment.groundColor, defaults.groundColor, 1e-6f));
+    CHECK(near(old.environment.skyIntensity, defaults.skyIntensity));
+    CHECK(near(old.environment.ambientIntensity, defaults.ambientIntensity));
+    CHECK(old.post.toneMapping == ToneMapping::ACES);
+    CHECK(near(old.post.exposure, 1.0f));
+    const Entity* oldSun = old.findByName("Sun");
+    CHECK(oldSun != nullptr && oldSun->light.has_value());
+    if (oldSun && oldSun->light) {
+        const Light lightDefaults;
+        CHECK(!oldSun->light->castShadow);
+        CHECK(oldSun->light->shadowMapSize == lightDefaults.shadowMapSize);
+        CHECK(near(oldSun->light->shadowExtent, lightDefaults.shadowExtent));
+        CHECK(near(oldSun->light->shadowBias, lightDefaults.shadowBias, 1e-9f));
+        CHECK(near(oldSun->light->shadowNormalBias, lightDefaults.shadowNormalBias, 1e-9f));
+        CHECK(near(oldSun->light->shadowFilterRadius, lightDefaults.shadowFilterRadius));
+    }
+
+    // Partial environment/post lines: present keys apply, missing default.
+    Scene partial = deserializeScene("nebula-scene 1\n"
+                                           "environment sky 0 skyIntensity 2.5\n"
+                                           "post exposure 0.5\n");
+    CHECK(!partial.environment.skyEnabled);
+    CHECK(near(partial.environment.skyIntensity, 2.5f));
+    CHECK(nearVec(partial.environment.zenithColor, defaults.zenithColor, 1e-6f));
+    CHECK(partial.post.toneMapping == ToneMapping::ACES);
+    CHECK(near(partial.post.exposure, 0.5f));
+
+    // buildFrame and clone carry environment/post (edit/play isolation).
+    FrameData frame;
+    scene.buildFrame(frame, 1.0f, true);
+    CHECK(!frame.environment.skyEnabled);
+    CHECK(near(frame.environment.skyIntensity, 1.75f));
+    CHECK(frame.post.toneMapping == ToneMapping::Reinhard);
+    CHECK(near(frame.post.exposure, 1.6f));
+    Scene copy = scene.clone();
+    CHECK(near(copy.environment.ambientIntensity, 0.35f));
+    CHECK(near(copy.post.exposure, 1.6f));
+    copy.environment.skyIntensity = 9.0f;
+    copy.post.exposure = 9.0f;
+    CHECK(near(scene.environment.skyIntensity, 1.75f));
+    CHECK(near(scene.post.exposure, 1.6f));
+}
+
+void environmentUndo() {
+    // The editor edits scene settings by direct writes inside a transaction
+    // plus noteMutation(), and light settings through Editor::setLight.
+    // Snapshot undo must cover both (it copies the whole Scene).
+    Scene scene;
+    Light sun;
+    Entity& sunEntity = scene.createLight("Sun", sun, {0.0f, 5.0f, 0.0f});
+    const EntityId sunId = sunEntity.id;
+    Editor editor;
+    editor.scene = &scene;
+
+    editor.beginTransaction("Edit Sky Intensity");
+    scene.environment.skyIntensity = 2.5f;
+    scene.post.exposure = 0.5f;
+    editor.noteMutation();
+    editor.endTransaction();
+    CHECK(near(scene.environment.skyIntensity, 2.5f));
+    CHECK(editor.undo());
+    CHECK(near(scene.environment.skyIntensity, 1.0f));
+    CHECK(near(scene.post.exposure, 1.0f));
+    CHECK(editor.redo());
+    CHECK(near(scene.environment.skyIntensity, 2.5f));
+    CHECK(near(scene.post.exposure, 0.5f));
+
+    Light edited = *scene.find(sunId)->light;
+    edited.castShadow = true;
+    edited.shadowMapSize = 1024;
+    editor.setLight(sunId, edited);
+    CHECK(scene.find(sunId)->light->castShadow);
+    CHECK(editor.undo());
+    CHECK(!scene.find(sunId)->light->castShadow);
+    CHECK(scene.find(sunId)->light->shadowMapSize == 2048);
+    CHECK(editor.redo());
+    CHECK(scene.find(sunId)->light->castShadow);
+    CHECK(scene.find(sunId)->light->shadowMapSize == 1024);
+}
+
 } // namespace
 
 int main() {
@@ -557,6 +868,11 @@ int main() {
     gizmoMaths();
     undoRedo();
     gizmoDragSession();
+    shadowCameraFit();
+    toneMappingCurves();
+    skyAndIrradiance();
+    environmentSerialization();
+    environmentUndo();
     std::cout << (failures == 0 ? "All engine tests passed\n" : "Engine tests FAILED\n");
     return failures == 0 ? 0 : 1;
 }

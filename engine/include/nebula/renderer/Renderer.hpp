@@ -44,6 +44,14 @@ struct RenderStats {
     std::size_t textureBytes = 0;    // approximate GPU texture memory (with mips)
     std::uint32_t viewportWidth = 0;
     std::uint32_t viewportHeight = 0;
+    // Shadow pass (M5): draws/triangles rendered into shadow maps, and the
+    // edge length of the largest shadow map used (0 = no shadow pass ran).
+    std::uint32_t shadowDrawCalls = 0;
+    std::uint32_t shadowTriangles = 0;
+    std::uint32_t shadowMapSize = 0;
+    // True when the frame was rendered into an HDR target and tone mapped
+    // (PostSettings), false for a direct-to-swapchain LDR path.
+    bool hdrEnabled = false;
 };
 
 class Renderer {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nebula/renderer/Environment.hpp"
 #include "nebula/renderer/FrameData.hpp"
 #include "nebula/renderer/Light.hpp"
 #include "nebula/renderer/Material.hpp"
@@ -43,6 +44,8 @@ public:
     glm::vec3 ambientLight{0.12f, 0.13f, 0.16f};
     glm::vec3 fogColor{0.015f, 0.02f, 0.035f};
     float fogDensity = 0.0f; // 0 = fog off
+    EnvironmentSettings environment; // analytic sky + sky-derived ambient
+    PostSettings post;               // tone mapping + exposure
 
     Entity& create(std::string entityName, EntityId parent = kNoEntity);
     Entity& createPrimitive(const std::string& primitive, glm::vec3 position = {0.0f, 0.0f, 0.0f});

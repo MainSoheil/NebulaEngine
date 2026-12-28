@@ -92,6 +92,15 @@ const char* lightTypeName(LightType type) {
     return "directional";
 }
 
+const char* toneMappingName(ToneMapping mode) {
+    switch (mode) {
+    case ToneMapping::None: return "none";
+    case ToneMapping::Reinhard: return "reinhard";
+    case ToneMapping::ACES: return "aces";
+    }
+    return "aces";
+}
+
 } // namespace
 
 std::string serializeScene(const Scene& scene) {
@@ -104,6 +113,20 @@ std::string serializeScene(const Scene& scene) {
                        scene.ambientLight.g, scene.ambientLight.b);
     out << std::format("fog {:.4g} {:.4g} {:.4g} {:.4g}\n", scene.fogColor.r, scene.fogColor.g,
                        scene.fogColor.b, scene.fogDensity);
+    // Environment/post (M5) are always written, like clear/ambient/fog
+    // above. Older builds warn about and skip these unknown statements, so
+    // new files still load there (with default sky/post); older files have
+    // no such lines and load here with the defaults.
+    const EnvironmentSettings& env = scene.environment;
+    out << std::format("environment sky {} zenith {:.4g} {:.4g} {:.4g} horizon {:.4g} {:.4g} "
+                       "{:.4g} ground {:.4g} {:.4g} {:.4g} skyIntensity {:.4g} "
+                       "ambientIntensity {:.4g}\n",
+                       env.skyEnabled ? 1 : 0, env.zenithColor.r, env.zenithColor.g,
+                       env.zenithColor.b, env.horizonColor.r, env.horizonColor.g,
+                       env.horizonColor.b, env.groundColor.r, env.groundColor.g,
+                       env.groundColor.b, env.skyIntensity, env.ambientIntensity);
+    out << std::format("post toneMapping {} exposure {:.4g}\n",
+                       toneMappingName(scene.post.toneMapping), scene.post.exposure);
     const Camera& camera = scene.camera;
     out << std::format("camera position {:.4g} {:.4g} {:.4g} yaw {:.4g} pitch {:.4g} fov {:.4g} "
                        "near {:.4g} far {:.4g}\n",
@@ -163,6 +186,16 @@ std::string serializeScene(const Scene& scene) {
                                lightTypeName(l.type), l.color.r, l.color.g, l.color.b, l.intensity,
                                l.direction.x, l.direction.y, l.direction.z, l.range,
                                l.innerAngleDegrees, l.outerAngleDegrees);
+            // Shadow fields (M5) go last on the line: an older build stops
+            // parsing an entity line at the first unknown key, so putting
+            // them at the end means it loses nothing it understands. They
+            // are written even when castShadow is off, so tuned settings
+            // survive toggling shadows off and saving.
+            out << std::format(" castShadow {} shadowMapSize {} shadowExtent {:.4g} "
+                               "shadowBias {:.6g} shadowNormalBias {:.6g} "
+                               "shadowFilterRadius {:.4g}",
+                               l.castShadow ? 1 : 0, l.shadowMapSize, l.shadowExtent,
+                               l.shadowBias, l.shadowNormalBias, l.shadowFilterRadius);
         }
         out << '\n';
     }
@@ -197,6 +230,42 @@ Scene deserializeScene(const std::string& text) {
         } else if (keyword == "fog") {
             scene.fogColor = reader.vec3();
             scene.fogDensity = reader.number();
+        } else if (keyword == "environment") {
+            // Key/value pairs, any subset, any order; missing keys keep
+            // their defaults, which is what makes pre-M5 files load as-is.
+            while (!reader.done()) {
+                const std::string key = reader.next();
+                if (key == "sky") scene.environment.skyEnabled = reader.number() != 0.0f;
+                else if (key == "zenith") scene.environment.zenithColor = reader.vec3();
+                else if (key == "horizon") scene.environment.horizonColor = reader.vec3();
+                else if (key == "ground") scene.environment.groundColor = reader.vec3();
+                else if (key == "skyIntensity")
+                    scene.environment.skyIntensity = reader.number();
+                else if (key == "ambientIntensity")
+                    scene.environment.ambientIntensity = reader.number();
+                else {
+                    log::warn("scene line {}: ignoring unknown environment key '{}'",
+                              lineNumber, key);
+                    break; // cannot know how many values it takes; stop this line
+                }
+            }
+        } else if (keyword == "post") {
+            while (!reader.done()) {
+                const std::string key = reader.next();
+                if (key == "toneMapping") {
+                    const std::string name = reader.next();
+                    if (name == "none") scene.post.toneMapping = ToneMapping::None;
+                    else if (name == "reinhard") scene.post.toneMapping = ToneMapping::Reinhard;
+                    else if (name == "aces") scene.post.toneMapping = ToneMapping::ACES;
+                    else
+                        log::warn("scene line {}: unknown toneMapping '{}', keeping {}",
+                                  lineNumber, name, toneMappingName(scene.post.toneMapping));
+                } else if (key == "exposure") scene.post.exposure = reader.number();
+                else {
+                    log::warn("scene line {}: ignoring unknown post key '{}'", lineNumber, key);
+                    break; // cannot know how many values it takes; stop this line
+                }
+            }
         } else if (keyword == "camera") {
             float yaw = 0.0f;
             float pitch = 0.0f;
@@ -292,7 +361,19 @@ Scene deserializeScene(const std::string& text) {
                 else if (key == "cone" && entity.light) {
                     entity.light->innerAngleDegrees = reader.number();
                     entity.light->outerAngleDegrees = reader.number();
-                } else {
+                } else if (key == "castShadow" && entity.light)
+                    entity.light->castShadow = reader.number() != 0.0f;
+                else if (key == "shadowMapSize" && entity.light)
+                    entity.light->shadowMapSize = static_cast<int>(reader.number());
+                else if (key == "shadowExtent" && entity.light)
+                    entity.light->shadowExtent = reader.number();
+                else if (key == "shadowBias" && entity.light)
+                    entity.light->shadowBias = reader.number();
+                else if (key == "shadowNormalBias" && entity.light)
+                    entity.light->shadowNormalBias = reader.number();
+                else if (key == "shadowFilterRadius" && entity.light)
+                    entity.light->shadowFilterRadius = reader.number();
+                else {
                     log::warn("scene line {}: ignoring unknown key '{}'", lineNumber, key);
                     break; // cannot know how many values it takes; stop this line
                 }
